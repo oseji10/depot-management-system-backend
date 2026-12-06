@@ -23,9 +23,11 @@ class ProductController extends Controller
     /** Bundles' contents are loaded only once their table exists (code uploaded before migrating must not break the page). */
     private static function with(): array
     {
-        return \Illuminate\Support\Facades\Schema::hasTable('product_bundle_items')
+        $with = \Illuminate\Support\Facades\Schema::hasTable('product_bundle_items')
             ? [...self::WITH, 'bundleItems.product:id,name,sku,base_unit_id', 'bundleItems.product.units.unit:id,name', 'bundleItems.unit:id,name']
             : self::WITH;
+
+        return \Illuminate\Support\Facades\Schema::hasColumn('products', 'variation_type_id') ? [...$with, 'variationType:id,name'] : $with;
     }
 
     private const WITH = [
@@ -64,6 +66,17 @@ class ProductController extends Controller
         }
         $rows->getCollection()->each(fn ($p) => $p->setAttribute('stock_units', $p->is_bundle ? ($made[$p->id] ?? 0) : (int) ($stock[$p->id] ?? 0)));
 
+        // Products with a Group option: how many groups can be made from what is in stock.
+        $groups = $rows->getCollection()->filter(fn ($p) => ! $p->is_bundle && $p->sells_group)
+            ->mapWithKeys(fn ($p) => [$p->id => $p->units->firstWhere('is_group', true)?->unit_id])->filter();
+        if ($groups->isNotEmpty()) {
+            $parts = DB::table('product_bundle_items')->whereIn('bundle_id', $groups->keys())->pluck('product_id')->unique();
+            $partStock = StockBalance::query()->where('status', 'saleable')->whereIn('product_id', $parts)
+                ->selectRaw('product_id, SUM(quantity) AS qty')->groupBy('product_id')->pluck('qty', 'product_id')->map(fn ($v) => (int) $v)->all();
+            $can = app(\App\Modules\Catalogue\Services\BundleStock::class)->available($groups->keys(), $partStock, $groups->all());
+            $rows->getCollection()->each(fn ($p) => $groups->has($p->id) ? $p->setAttribute('group_stock', $can[$p->id] ?? 0) : null);
+        }
+
         return response()->json($rows);
     }
 
@@ -80,14 +93,20 @@ class ProductController extends Controller
 
         $product = DB::transaction(function () use ($data, $storeId) {
             $product = Product::create([
-                ...collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity'])->all(),
+                // Sent by the product form; an older caller that does not send them gets what it describes.
+                'sells_single' => true, 'sells_variations' => ! empty($data['units']), 'sells_group' => false,
+                ...collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity', 'group_name'])->all(),
+                ...(($data['is_bundle'] ?? false) ? ['sells_single' => false, 'sells_variations' => false, 'sells_group' => true] : []),
                 'store_id' => $storeId,
             ]);
             $this->syncUnits($product, $data['barcode'] ?? null, ($data['is_bundle'] ?? false) ? [] : ($data['units'] ?? []), $data['base_quantity'] ?? null);
 
             if ($data['is_bundle'] ?? false) {
                 $this->syncBundle($product, $data['bundle_items'] ?? []);
+            } else {
+                $this->syncGroup($product, $data);
             }
+            $this->assertSellsSomething($product);
 
             return $product;
         });
@@ -142,21 +161,44 @@ class ProductController extends Controller
         $newBase = isset($data['base_unit_id']) ? (int) $data['base_unit_id'] : null;
         unset($data['base_unit_id'], $data['is_bundle']); // a product cannot turn into a bundle or back once made
 
-        DB::transaction(function () use ($product, $data, $newBase) {
+        DB::transaction(function () use ($product, &$data, $newBase) {
             if ($newBase !== null && $newBase !== (int) $product->base_unit_id) {
                 // Stock is counted in the smallest variation. Swapping it for one of a different size would change what
                 // every stock number means, so it is only allowed before the product has any stock or sales.
                 $oldBase = ProductUnit::where('product_id', $product->id)->where('is_base', true)->first();
                 $oldQty = (int) ($oldBase?->quantity ?: 1);
                 $newQty = (int) ($data['base_quantity'] ?? 1);
-                if ($newQty !== $oldQty && $this->hasHistory($product)) {
+                if ($newQty !== $oldQty && $this->hasHistory($product->id)) {
+                    // Its stock and sales are counted in the old smallest variation (e.g. Can). Rather than refuse, that one stays
+                    // the counting unit and every variation chosen now is added on top of it, sized in it (a Pack of 6 = 6 Cans).
+                    // Untick Regular to stop the old one being sold on its own.
                     $old = $oldBase?->unit?->name ?? 'its smallest variation';
-                    throw ValidationException::withMessages(['units' => "{$product->name} already has stock or sales counted in {$old}. Keep {$old} as one of its variations (you can still sell only the bigger ones)."]);
+                    $rows = [['unit_id' => $newBase, 'quantity' => $newQty, 'barcode' => $data['barcode'] ?? null],
+                        ...array_map(fn ($u) => ['unit_id' => (int) $u['unit_id'], 'quantity' => (int) ($u['quantity'] ?? $u['factor'] * $newQty), 'barcode' => $u['barcode'] ?? null], $data['units'] ?? [])];
+                    $units = [];
+                    foreach ($rows as $r) {
+                        if ((int) $r['unit_id'] === (int) $product->base_unit_id || $r['quantity'] === $oldQty) {
+                            continue; // the same size as the counting unit: nothing to add
+                        }
+                        if ($r['quantity'] < $oldQty || $r['quantity'] % $oldQty !== 0) {
+                            $name = \App\Modules\Catalogue\Models\Unit::find($r['unit_id'])?->name ?? 'A variation';
+                            throw ValidationException::withMessages(['units' => "{$product->name} counts its stock in {$old} ({$oldQty}). {$name} ({$r['quantity']}) must be a whole number of {$old}s, e.g. ".($oldQty * 6).'.']);
+                        }
+                        $units[] = ['unit_id' => $r['unit_id'], 'factor' => intdiv($r['quantity'], $oldQty), 'quantity' => $r['quantity'], 'barcode' => $r['barcode']];
+                    }
+                    $data['units'] = $units;
+                    $data['base_quantity'] = $oldQty;
+                    $data['barcode'] = $oldBase?->barcode;
+                } else {
+                    $this->relabelBase($product, $newBase);
                 }
-                $this->relabelBase($product, $newBase);
             }
 
-            $product->update(collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity'])->all());
+            if ($product->is_bundle) {
+                // An older bundle product has no stock of its own: it is only ever sold as its bundle.
+                unset($data['sells_single'], $data['sells_variations'], $data['sells_group']);
+            }
+            $product->update(collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity', 'group_name'])->all());
 
             if ($product->is_bundle && array_key_exists('bundle_items', $data)) {
                 $this->syncBundle($product, $data['bundle_items']);
@@ -166,6 +208,11 @@ class ProductController extends Controller
             if (array_key_exists('units', $data) && ! $product->is_bundle) {
                 $this->syncUnits($product, $data['barcode'] ?? null, $data['units'], $data['base_quantity'] ?? null);
             }
+
+            if (! $product->is_bundle && (array_key_exists('sells_group', $data) || array_key_exists('bundle_items', $data) || array_key_exists('units', $data))) {
+                $this->syncGroup($product->fresh(), $data);
+            }
+            $this->assertSellsSomething($product->fresh());
         });
 
         return response()->json($product->fresh(self::with()));
@@ -395,7 +442,61 @@ class ProductController extends Controller
             );
         }
 
-        ProductUnit::where('product_id', $product->id)->whereNotIn('unit_id', $keep)->update(['is_active' => false]);
+        ProductUnit::where('product_id', $product->id)->whereNotIn('unit_id', $keep)
+            ->when(\Illuminate\Support\Facades\Schema::hasColumn('product_units', 'is_group'), fn ($q) => $q->where('is_group', false))
+            ->update(['is_active' => false]);
+    }
+
+    /**
+     * The product's Group option: a "sold as" choice of its own (named e.g. "Group" or "Party pack") whose sale takes stock
+     * from each product inside it. Switching Group off keeps what is in it, ready for switching it back on.
+     */
+    private function syncGroup(Product $product, array $data): void
+    {
+        $on = (bool) ($data['sells_group'] ?? $product->sells_group);
+        $current = ProductUnit::where('product_id', $product->id)->where('is_group', true)->first();
+
+        if (! $on) {
+            ProductUnit::where('product_id', $product->id)->where('is_group', true)->update(['is_active' => false]);
+
+            return;
+        }
+
+        $name = trim((string) ($data['group_name'] ?? '')) ?: ($current?->unit?->name ?? 'Group');
+        $unitId = \App\Modules\Catalogue\Services\UnitNames::find($product->store_id, $name);
+
+        $clash = ProductUnit::where('product_id', $product->id)->where('unit_id', $unitId)->where('is_group', false)->where('is_active', true)->exists();
+        if ($clash) {
+            throw ValidationException::withMessages(['group_name' => "{$name} is already one of this product's variations. Give the group another name, e.g. {$name} mix."]);
+        }
+
+        // Only one group option per product: any older one (another name) is switched off.
+        ProductUnit::where('product_id', $product->id)->where('is_group', true)->where('unit_id', '!=', $unitId)->update(['is_active' => false]);
+        ProductUnit::updateOrCreate(
+            ['product_id' => $product->id, 'unit_id' => $unitId],
+            ['store_id' => $product->store_id, 'factor' => 1, 'barcode' => null, 'is_base' => false, 'is_group' => true, 'is_active' => true],
+        );
+
+        if (array_key_exists('bundle_items', $data)) {
+            $this->syncBundle($product, $data['bundle_items'] ?? [], true);
+        } elseif (! DB::table('product_bundle_items')->where('bundle_id', $product->id)->exists()) {
+            throw ValidationException::withMessages(['bundle_items' => 'Add the products that go in the group.']);
+        }
+    }
+
+    /** A product must be sellable some way: Regular, Variation or Group. */
+    private function assertSellsSomething(Product $product): void
+    {
+        if ($product->is_bundle) {
+            return;
+        }
+        if (! $product->sells_single && ! $product->sells_variations && ! $product->sells_group) {
+            throw ValidationException::withMessages(['sells_single' => 'Choose at least one way to sell this product: Regular, Variation or Group.']);
+        }
+        if ($product->sells_variations && ! $product->sells_single
+            && ! ProductUnit::where('product_id', $product->id)->where('is_base', false)->where('is_group', false)->where('is_active', true)->exists()) {
+            throw ValidationException::withMessages(['units' => 'Add the variations this product is sold in, or switch Variation off.']);
+        }
     }
 
     private function assertUnitsValid(Product $product, ?string $baseBarcode, array $units): void
@@ -481,10 +582,10 @@ class ProductController extends Controller
      * Replace what is inside a bundle. Each item is a product in one of its variations (default: its smallest), e.g.
      * 2 crates of Coke 50cl. Bundles cannot hold other bundles, or themselves.
      */
-    private function syncBundle(Product $bundle, array $items): void
+    private function syncBundle(Product $bundle, array $items, bool $group = false): void
     {
         if ($items === []) {
-            throw ValidationException::withMessages(['bundle_items' => 'Add at least one product to the bundle.']);
+            throw ValidationException::withMessages(['bundle_items' => $group ? 'Add the products that go in the group.' : 'Add at least one product to the bundle.']);
         }
 
         $rows = [];
@@ -492,12 +593,13 @@ class ProductController extends Controller
             $part = Product::with('units')->find($item['product_id'])
                 ?? throw ValidationException::withMessages(["bundle_items.$i.product_id" => 'That product was not found.']);
 
-            if ($part->id === $bundle->id || $part->is_bundle) {
-                throw ValidationException::withMessages(["bundle_items.$i.product_id" => "{$part->name} cannot go inside a bundle."]);
+            // A group may hold the product itself (e.g. 4 Coke + 4 Fanta in Coke's group); a bundle may not.
+            if (($part->id === $bundle->id && ! $group) || $part->is_bundle) {
+                throw ValidationException::withMessages(["bundle_items.$i.product_id" => "{$part->name} cannot go inside a ".($group ? 'group' : 'bundle').'.']);
             }
 
             $unitId = (int) ($item['unit_id'] ?? $part->base_unit_id);
-            $variation = $part->units->first(fn ($u) => (int) $u->unit_id === $unitId && $u->is_active)
+            $variation = $part->units->first(fn ($u) => (int) $u->unit_id === $unitId && $u->is_active && ! ($u->is_group ?? false))
                 ?? throw ValidationException::withMessages(["bundle_items.$i.unit_id" => "{$part->name} is not sold that way."]);
 
             $key = "{$part->id}:{$unitId}";
@@ -513,8 +615,95 @@ class ProductController extends Controller
         DB::table('product_bundle_items')->insert(array_values($rows));
     }
 
+    /**
+     * One product's figures for its statistics page: stock now, what sold over the period (by month, by variation, to whom),
+     * what came in, and how profitable it was. Follows the branch picker like the rest of the app.
+     */
+    public function stats(Request $request, int $id): JsonResponse
+    {
+        $product = Product::with(['category:id,name', 'baseUnit:id,name', 'units.unit:id,name'])->findOrFail($id);
+        $days = max(7, min(366, (int) $request->query('days', 90)));
+        $from = now()->subDays($days - 1)->startOfDay();
+
+        $sold = fn () => \App\Modules\Sales\Models\Sale::query()->where('sales.status', 'completed')
+            ->join('sale_lines', 'sale_lines.sale_id', '=', 'sales.id')->where('sale_lines.product_id', $product->id);
+
+        $period = $sold()->where('sales.sold_at', '>=', $from)
+            ->selectRaw('COALESCE(SUM(sale_lines.quantity * sale_lines.factor), 0) AS units, COALESCE(SUM(sale_lines.line_total), 0) AS revenue,
+                COALESCE(SUM(sale_lines.cost_total), 0) AS cost, COUNT(DISTINCT sales.id) AS orders, COUNT(DISTINCT sales.customer_id) AS customers')->first();
+
+        // Per day in SQL (DATE() works on every database), then added up per month here.
+        $monthly = $sold()->where('sales.sold_at', '>=', now()->startOfMonth()->subMonths(11))
+            ->selectRaw('DATE(sales.sold_at) AS day, SUM(sale_lines.quantity * sale_lines.factor) AS units, SUM(sale_lines.line_total) AS revenue')
+            ->groupByRaw('DATE(sales.sold_at)')->get()
+            ->groupBy(fn ($r) => substr((string) $r->day, 0, 7))
+            ->map(fn ($days) => ['units' => (int) $days->sum('units'), 'revenue' => (int) $days->sum('revenue')]);
+        $months = collect(range(11, 0))->map(function ($ago) use ($monthly) {
+            $m = now()->startOfMonth()->subMonths($ago)->format('Y-m');
+
+            return ['month' => $m, 'units' => $monthly[$m]['units'] ?? 0, 'revenue' => $monthly[$m]['revenue'] ?? 0];
+        })->values();
+
+        $byUnit = $sold()->where('sales.sold_at', '>=', $from)->join('units', 'units.id', '=', 'sale_lines.unit_id')
+            ->selectRaw('units.name AS unit, SUM(sale_lines.quantity) AS quantity, SUM(sale_lines.line_total) AS revenue')
+            ->groupBy('units.name')->orderByDesc('revenue')->get()
+            ->map(fn ($r) => ['unit' => $r->unit, 'quantity' => (int) $r->quantity, 'revenue' => (int) $r->revenue]);
+
+        $customers = $sold()->where('sales.sold_at', '>=', $from)->leftJoin('customers', 'customers.id', '=', 'sales.customer_id')
+            ->selectRaw("COALESCE(customers.name, 'Walk-in customers') AS name, sales.customer_id AS id, SUM(sale_lines.quantity * sale_lines.factor) AS units, SUM(sale_lines.line_total) AS revenue")
+            ->groupBy('sales.customer_id', 'customers.name')->orderByDesc('revenue')->limit(5)->get()
+            ->map(fn ($r) => ['id' => $r->id, 'name' => $r->name, 'units' => (int) $r->units, 'revenue' => (int) $r->revenue]);
+
+        $lastSold = $sold()->max('sales.sold_at');
+
+        $stock = \App\Modules\Inventory\Models\StockBalance::query()->where('stock_balances.product_id', $product->id)
+            ->join('warehouses', 'warehouses.id', '=', 'stock_balances.warehouse_id')
+            ->selectRaw('warehouses.id, warehouses.name, warehouses.type, stock_balances.status, SUM(stock_balances.quantity) AS qty')
+            ->groupBy('warehouses.id', 'warehouses.name', 'warehouses.type', 'stock_balances.status')->get()
+            ->groupBy('id')->map(fn ($rows) => [
+                'warehouse' => $rows->first()->name, 'is_van' => $rows->first()->type === 'van',
+                'saleable' => (int) $rows->where('status', 'saleable')->sum('qty'), 'other' => (int) $rows->where('status', '!=', 'saleable')->sum('qty'),
+            ])->filter(fn ($r) => $r['saleable'] !== 0 || $r['other'] !== 0)->sortByDesc('saleable')->values();
+
+        $moves = \App\Modules\Inventory\Models\StockMovement::query()->where('product_id', $product->id)->where('occurred_at', '>=', $from)
+            ->selectRaw('movement_type, SUM(quantity) AS qty')->groupBy('movement_type')->pluck('qty', 'movement_type');
+        $lastReceived = \App\Modules\Inventory\Models\StockMovement::query()->where('product_id', $product->id)->where('movement_type', 'receipt')->max('occurred_at');
+
+        $units = (int) $period->units;
+        $onHand = (int) $stock->sum('saleable');
+        $perDay = $units / $days;
+
+        return response()->json([
+            'product' => $product,
+            'days' => $days,
+            'from' => $from->toDateString(),
+            'sales' => [
+                'units' => $units, 'revenue' => (int) $period->revenue,
+                // Cost and profit only for people who see reports (cost prices are sensitive).
+                'cost' => $request->user()->can('reports.view') ? (int) $period->cost : null,
+                'profit' => $request->user()->can('reports.view') ? (int) $period->revenue - (int) $period->cost : null,
+                'orders' => (int) $period->orders, 'customers' => (int) $period->customers,
+                'average_price' => $units > 0 ? intdiv((int) $period->revenue, $units) : null, // per smallest unit
+                'last_sold_at' => $lastSold,
+            ],
+            'months' => $months,
+            'by_unit' => $byUnit,
+            'top_customers' => $customers,
+            'stock' => ['on_hand' => $onHand, 'other' => (int) $stock->sum('other'), 'by_warehouse' => $stock,
+                // At the recent selling rate, roughly how many days the saleable stock lasts.
+                'days_cover' => $perDay > 0 ? (int) floor($onHand / $perDay) : null],
+            'movement' => [
+                'received' => (int) (($moves['receipt'] ?? 0) + ($moves['receipt_reversal'] ?? 0)),
+                'returned' => (int) ($moves['sale_return'] ?? 0),
+                'adjusted' => (int) (($moves['adjustment'] ?? 0) + ($moves['count_variance'] ?? 0)),
+                'last_received_at' => $lastReceived,
+            ],
+        ]);
+    }
+
     private function rules(int $storeId, ?Product $product = null): array
     {
+        \App\Modules\Catalogue\Support\PackagingTypes::ensure($storeId);
         $unit = Rule::exists('units', 'id')->where('store_id', $storeId);
 
         return [
@@ -523,7 +712,7 @@ class ProductController extends Controller
                 Rule::unique('products', 'sku')->where('store_id', $storeId)->ignore($product?->id)],
             'brand' => ['nullable', 'string', 'max:60'],
             'size_label' => ['nullable', 'string', 'max:30'],
-            'packaging' => ['required', Rule::in(Product::PACKAGING)],
+            'packaging' => ['required', 'string', Rule::exists('packaging_types', 'code')->where('store_id', $storeId)],
             'is_returnable' => ['sometimes', 'boolean'],
             'tracks_expiry' => ['sometimes', 'boolean'],
             'expiry_alert_days' => ['nullable', 'integer', 'min:1', 'max:730'],
@@ -547,6 +736,12 @@ class ProductController extends Controller
             'bundle_items.*.product_id' => ['required', 'integer', Rule::exists('products', 'id')->where('store_id', $storeId)],
             'bundle_items.*.unit_id' => ['nullable', 'integer', $unit],
             'bundle_items.*.quantity' => ['required', 'integer', 'min:1', 'max:100000'],
+            // Sold three ways, each on or off: Regular (single item), Variation (bigger packs/sizes), Group (a mix sold as one).
+            'sells_single' => ['sometimes', 'boolean'],
+            'sells_variations' => ['sometimes', 'boolean'],
+            'sells_group' => ['sometimes', 'boolean'],
+            'group_name' => ['nullable', 'string', 'max:50'],
+            'variation_type_id' => ['nullable', 'integer', Rule::exists('variation_types', 'id')->where('store_id', $storeId)],
         ];
     }
 }

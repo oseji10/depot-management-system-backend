@@ -18,6 +18,7 @@ class Product extends Model
         'store_id', 'sku', 'name', 'brand', 'size_label', 'packaging', 'is_returnable', 'tracks_expiry', 'expiry_alert_days',
         'category_id', 'rebate_category_id', 'base_unit_id', 'units_per_case', 'is_active', 'image_path',
         'bottle_container_id', 'crate_container_id', 'is_bundle',
+        'variation_type_id', 'sells_single', 'sells_variations', 'sells_group',
     ];
 
     protected $hidden = ['image_path'];
@@ -38,7 +39,33 @@ class Product extends Model
 
     protected function casts(): array
     {
-        return ['is_returnable' => 'boolean', 'tracks_expiry' => 'boolean', 'is_active' => 'boolean', 'is_bundle' => 'boolean'];
+        return ['is_returnable' => 'boolean', 'tracks_expiry' => 'boolean', 'is_active' => 'boolean', 'is_bundle' => 'boolean',
+            'sells_single' => 'boolean', 'sells_variations' => 'boolean', 'sells_group' => 'boolean'];
+    }
+
+    /**
+     * Whether this "sold as" option may be sold right now. A product is sold up to three ways, each switched on or off:
+     * Regular (its single item), Variation (its bigger packs/sizes) and Group (a mix of products sold as one).
+     * An older bundle product is always sold as its bundle.
+     */
+    public function sells(ProductUnit $unit): bool
+    {
+        if (! $unit->is_active) {
+            return false;
+        }
+        if ($unit->is_group ?? false) {
+            return (bool) ($this->sells_group ?? false);
+        }
+        if ($this->is_bundle) {
+            return true;
+        }
+
+        return $unit->is_base ? (bool) ($this->sells_single ?? true) : (bool) ($this->sells_variations ?? true);
+    }
+
+    public function variationType(): BelongsTo
+    {
+        return $this->belongsTo(VariationType::class);
     }
 
     public function category(): BelongsTo

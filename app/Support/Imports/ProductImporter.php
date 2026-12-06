@@ -21,16 +21,181 @@ use Illuminate\Support\Facades\DB;
  */
 class ProductImporter
 {
-    public function __construct(private int $storeId, private User $actor, private ?int $categoryId, private ?int $baseUnitId, private ?Warehouse $warehouse)
+    /**
+     * @param  list<string>  $soldAs  how new products are sold when the file does not say: any of single, variations, group
+     * @param  int|null  $variationTypeId  the variation type for new products sold in variations, when the file names none
+     */
+    public function __construct(private int $storeId, private User $actor, private ?int $categoryId, private ?int $baseUnitId, private ?Warehouse $warehouse,
+        private array $soldAs = ['single'], private ?int $variationTypeId = null)
     {
+    }
+
+    /** "Regular, Variation", "Group", "single + variations"... → the switches. Empty → null (use the screen's choice). */
+    public static function soldAsFrom(?string $v): ?array
+    {
+        $parts = preg_split('/[,;\/+&]|\band\b/i', mb_strtolower((string) $v), -1, PREG_SPLIT_NO_EMPTY);
+        $out = [];
+        foreach ($parts as $p) {
+            $p = trim($p);
+            if (preg_match('/^(regular|single|singles?|piece)/', $p)) {
+                $out['single'] = true;
+            } elseif (preg_match('/^variation|^sizes?|^packs?/', $p)) {
+                $out['variations'] = true;
+            } elseif (preg_match('/^group|^bundle|^mix/', $p)) {
+                $out['group'] = true;
+            }
+        }
+
+        return $out ? array_keys($out) : null;
+    }
+
+    /** "Small:1, Medium:6, Large:24" (or "Small = 1") → [['name' => 'Small', 'quantity' => 1], ...]. */
+    public static function subsFrom(?string $v): array
+    {
+        $out = [];
+        foreach (preg_split('/[,;\n]/', (string) $v, -1, PREG_SPLIT_NO_EMPTY) as $part) {
+            if (preg_match('/^\s*(.+?)\s*(?:[:=x×]\s*(\d+))?\s*$/u', $part, $m) && trim($m[1]) !== '') {
+                $out[] = ['name' => mb_substr(trim($m[1]), 0, 50), 'quantity' => isset($m[2]) && $m[2] !== '' ? (int) $m[2] : null];
+            }
+        }
+
+        return $out;
+    }
+
+    private array $typeCache = [];
+
+    /** The row's Variation type (made from its Sub-variations if it is new), or the one chosen on screen. */
+    private function variationTypeFor(array $row, array $subs): ?\App\Modules\Catalogue\Models\VariationType
+    {
+        $name = Cell::text($row, 'Variation type', 120);
+        if ($name === null) {
+            return $this->variationTypeId ? \App\Modules\Catalogue\Models\VariationType::with('items.unit')->find($this->variationTypeId) : null;
+        }
+
+        $key = mb_strtolower($name);
+        if (isset($this->typeCache[$key])) {
+            return $this->typeCache[$key];
+        }
+
+        $type = \App\Modules\Catalogue\Models\VariationType::with('items.unit')->whereRaw('LOWER(name) = ?', [$key])->first();
+        if (! $type) {
+            if ($subs === []) {
+                throw new \RuntimeException("there is no variation type called \"{$name}\". Add its sub-variations in the Sub-variations column (e.g. Small:1, Medium:6, Large:24) to create it, or add it on the Variations page.");
+            }
+            $type = \App\Modules\Catalogue\Models\VariationType::create(['store_id' => $this->storeId, 'name' => $name, 'is_active' => true]);
+            foreach ($subs as $i => $sub) {
+                \App\Modules\Catalogue\Models\VariationTypeItem::create([
+                    'store_id' => $this->storeId, 'variation_type_id' => $type->id, 'unit_id' => UnitNames::find($this->storeId, $sub['name']),
+                    'quantity' => $sub['quantity'], 'sort_order' => $i,
+                ]);
+            }
+            $type->load('items.unit');
+        }
+
+        return $this->typeCache[$key] = $type;
+    }
+
+    /**
+     * The product's variations: the type's sub-variations with their quantities (the row's Sub-variations column can change
+     * them). Stock is counted in the smallest; each other one must be a whole number of it.
+     *
+     * @return array{base: array{unit_id: int, quantity: ?int}, others: list<array{unit_id: int, factor: int, quantity: int}>}
+     */
+    private function variationPlan(?\App\Modules\Catalogue\Models\VariationType $type, array $subs): array
+    {
+        $items = [];
+        foreach ($type?->items ?? [] as $item) {
+            $items[mb_strtolower($item->unit->name)] = ['name' => $item->unit->name, 'quantity' => $item->quantity];
+        }
+        foreach ($subs as $sub) {
+            $items[mb_strtolower($sub['name'])] = ['name' => $sub['name'], 'quantity' => $sub['quantity'] ?? ($items[mb_strtolower($sub['name'])]['quantity'] ?? null)];
+        }
+        if ($items === []) {
+            throw new \RuntimeException('it is sold in variations but has no Variation type or Sub-variations.');
+        }
+
+        $items = array_values($items);
+        if (count($items) === 1) {
+            return ['base' => ['unit_id' => UnitNames::find($this->storeId, $items[0]['name']), 'quantity' => $items[0]['quantity']], 'others' => []];
+        }
+        foreach ($items as $it) {
+            if (! $it['quantity']) {
+                throw new \RuntimeException("give {$it['name']} a quantity (e.g. {$it['name']}:24), so its variations can be counted together.");
+            }
+        }
+        usort($items, fn ($a, $b) => $a['quantity'] <=> $b['quantity']);
+        $min = $items[0]['quantity'];
+        $others = [];
+        foreach (array_slice($items, 1) as $it) {
+            if ($it['quantity'] === $min || $it['quantity'] % $min !== 0) {
+                throw new \RuntimeException("{$it['name']} ({$it['quantity']}) must be a whole number of {$items[0]['name']} ({$min}).");
+            }
+            $others[] = ['unit_id' => UnitNames::find($this->storeId, $it['name']), 'factor' => intdiv($it['quantity'], $min), 'quantity' => $it['quantity']];
+        }
+
+        return ['base' => ['unit_id' => UnitNames::find($this->storeId, $items[0]['name']), 'quantity' => $min], 'others' => $others];
+    }
+
+    /** "COKE50 x 4; Fanta 50cl x 4 Crate" → what goes in the group (by Product ID or name, optionally in a variation). */
+    private function groupItems(?string $v, Product $self): array
+    {
+        $rows = [];
+        foreach (preg_split('/[;\n]/', (string) $v, -1, PREG_SPLIT_NO_EMPTY) as $part) {
+            if (! preg_match('/^\s*(.+?)\s*[x×*]\s*(\d+)\s*(.*)$/iu', $part, $m)) {
+                throw new \RuntimeException("cannot read \"".trim($part)."\" in Group items. Write it like COKE50 x 4; FANTA50 x 4.");
+            }
+            $ref = trim($m[1]);
+            $part = Product::with('units.unit')->where('sku', $ref)->first() ?? Product::with('units.unit')->whereRaw('LOWER(name) = ?', [self::key($ref)])->first()
+                ?? throw new \RuntimeException("\"{$ref}\" in Group items is not a product yet. Put it higher up in the file, or add it first.");
+            if ($part->is_bundle) {
+                throw new \RuntimeException("{$part->name} is a bundle and cannot go inside a group.");
+            }
+            $unitName = trim($m[3]);
+            $unit = $unitName === '' ? $part->units->firstWhere('is_base', true)
+                : $part->units->first(fn ($u) => $u->is_active && ! $u->is_group && mb_strtolower($u->unit?->name ?? '') === mb_strtolower($unitName));
+            if (! $unit) {
+                throw new \RuntimeException("{$part->name} is not sold as {$unitName}.");
+            }
+            $key = "{$part->id}:{$unit->unit_id}";
+            $rows[$key] = [
+                'bundle_id' => $self->id, 'product_id' => $part->id, 'unit_id' => $unit->unit_id,
+                'quantity' => ($rows[$key]['quantity'] ?? 0) + (int) $m[2], 'base_quantity' => ($rows[$key]['base_quantity'] ?? 0) + (int) $m[2] * $unit->factor,
+                'created_at' => now(), 'updated_at' => now(),
+            ];
+        }
+
+        return array_values($rows);
+    }
+
+    private array $packagingCache = [];
+
+    /** The row's Packaging type (a new name becomes a new type), else worked out from the product name. */
+    private function packagingFor(array $row, string $name): \App\Modules\Catalogue\Models\PackagingType
+    {
+        $typed = Cell::text($row, 'Packaging type', 60) ?? Cell::text($row, 'Packaging', 60);
+        $key = mb_strtolower($typed ?? '#'.self::packaging($name));
+
+        return $this->packagingCache[$key] ??= (function () use ($typed, $name) {
+            $found = \App\Modules\Catalogue\Support\PackagingTypes::match($this->storeId, $typed ?? self::packaging($name));
+            if ($found) {
+                return $found;
+            }
+            if ($typed === null) {
+                return \App\Modules\Catalogue\Support\PackagingTypes::match($this->storeId, 'other');
+            }
+
+            return \App\Modules\Catalogue\Models\PackagingType::create([
+                'store_id' => $this->storeId, 'code' => \App\Modules\Catalogue\Support\PackagingTypes::codeFor($this->storeId, $typed), 'name' => mb_substr($typed, 0, 60), 'is_returnable' => false, 'is_active' => true,
+            ]);
+        })();
     }
 
     private array $unitCache = [];
 
     /** The sheet's own Unit column wins; otherwise the product name says (RGB = Bottle, PET = Plastic bottle, CAN = Can); otherwise the unit chosen on screen. */
-    private function unitFor(array $row, string $packaging): int
+    private function unitFor(array $row, \App\Modules\Catalogue\Models\PackagingType $packaging): int
     {
-        $name = Cell::text($row, 'Unit', 50) ?? match ($packaging) { 'rgb' => 'Bottle', 'pet' => 'Plastic bottle', 'can' => 'Can', default => null };
+        $name = Cell::text($row, 'Unit', 50) ?? $packaging->usual_unit;
 
         if ($name === null) {
             return $this->baseUnitId ?? $this->unitCache['_'] ??= UnitNames::find($this->storeId, 'Bottle');
@@ -125,15 +290,50 @@ class ProductImporter
                         return;
                     }
 
-                    $packaging = self::packagingFrom(Cell::text($row, 'Packaging', 20)) ?? self::packaging($name);
-                    $unitId = $this->unitFor($row, $packaging);
+                    $packaging = $this->packagingFor($row, $name);
+                    $modes = self::soldAsFrom(Cell::text($row, 'Sold as', 60)) ?? $this->soldAs;
+                    $subs = self::subsFrom(Cell::text($row, 'Sub-variations', 300));
+                    if (Cell::text($row, 'Variation type', 120) !== null || $subs !== []) {
+                        $modes[] = 'variations';
+                    }
+                    if (Cell::text($row, 'Group items', 500) !== null) {
+                        $modes[] = 'group';
+                    }
+                    $modes = array_values(array_unique($modes ?: ['single']));
+
+                    $type = in_array('variations', $modes, true) ? $this->variationTypeFor($row, $subs) : null;
+                    $plan = $type || $subs !== [] ? $this->variationPlan($type, $subs) : null;
+                    $unitId = $plan['base']['unit_id'] ?? $this->unitFor($row, $packaging);
+
                     $product = Product::create([
-                        'store_id' => $this->storeId, 'sku' => $sku, 'name' => $name, 'packaging' => $packaging, 'is_returnable' => $packaging === 'rgb',
+                        'store_id' => $this->storeId, 'sku' => $sku, 'name' => $name, 'packaging' => $packaging->code, 'is_returnable' => (bool) $packaging->is_returnable,
                         'size_label' => preg_match('/(\d+(?:\.\d+)?)\s?(cl|ml|l)\b/i', $name, $m) ? mb_strtolower($m[1].$m[2]) : null,
                         'category_id' => $this->categoryFor($row), 'base_unit_id' => $unitId, 'is_active' => true,
+                        'sells_single' => in_array('single', $modes, true), 'sells_variations' => in_array('variations', $modes, true), 'sells_group' => in_array('group', $modes, true),
+                        'variation_type_id' => $type?->id,
                     ]);
 
-                    $unit = ProductUnit::create(['store_id' => $this->storeId, 'product_id' => $product->id, 'unit_id' => $unitId, 'factor' => 1, 'is_base' => true, 'is_active' => true]);
+                    $unit = ProductUnit::create(['store_id' => $this->storeId, 'product_id' => $product->id, 'unit_id' => $unitId, 'factor' => 1, 'quantity' => $plan['base']['quantity'] ?? null, 'is_base' => true, 'is_active' => true]);
+                    foreach ($plan['others'] ?? [] as $o) {
+                        ProductUnit::create(['store_id' => $this->storeId, 'product_id' => $product->id, 'unit_id' => $o['unit_id'], 'factor' => $o['factor'], 'quantity' => $o['quantity'], 'is_base' => false, 'is_active' => true]);
+                    }
+
+                    if (in_array('group', $modes, true)) {
+                        $items = $this->groupItems(Cell::text($row, 'Group items', 500), $product);
+                        if ($items === []) {
+                            throw new \RuntimeException('it is sold as a Group but Group items is empty (e.g. COKE50 x 4; FANTA50 x 4).');
+                        }
+                        $groupUnit = UnitNames::find($this->storeId, Cell::text($row, 'Group name', 50) ?? 'Group');
+                        if (ProductUnit::where('product_id', $product->id)->where('unit_id', $groupUnit)->exists()) {
+                            throw new \RuntimeException('its Group name is the same as one of its variations. Give the group another name.');
+                        }
+                        ProductUnit::create(['store_id' => $this->storeId, 'product_id' => $product->id, 'unit_id' => $groupUnit, 'factor' => 1, 'is_base' => false, 'is_group' => true, 'is_active' => true]);
+                        DB::table('product_bundle_items')->insert($items);
+                        $report->add('groups');
+                    }
+                    if ($plan && $plan['others']) {
+                        $report->add('with_variations');
+                    }
                     $report->add('created');
 
                     if ($price && $list) {
@@ -148,6 +348,9 @@ class ProductImporter
                     }
                 });
             } catch (\Throwable $e) {
+                // A type or packaging made for this row was rolled back with it: forget them.
+                $this->typeCache = [];
+                $this->packagingCache = [];
                 $report->problem($line, "{$name}: ".$e->getMessage());
             }
         }

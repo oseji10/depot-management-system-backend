@@ -92,23 +92,55 @@ class FuelController extends Controller
         return response()->json($rows);
     }
 
+    /**
+     * Who a voucher can go to: van salesmen and everyone else on the system, each with the vehicle they usually drive
+     * (so choosing the person fills in the vehicle).
+     */
+    public function people(): JsonResponse
+    {
+        $vans = \App\Modules\Organization\Models\Warehouse::where('type', 'van')->whereNotNull('assigned_user_id')->pluck('assigned_user_id')->flip();
+        $vehicles = \App\Modules\Fleet\Models\Vehicle::query()->whereNotNull('default_driver_id')->where('status', '!=', 'retired')
+            ->orderBy('reg_no')->get(['id', 'reg_no', 'default_driver_id'])->groupBy('default_driver_id');
+
+        $people = User::query()->visibleToActor()->where('users.is_active', true)->orderBy('users.name')->get(['users.id', 'users.name', 'users.phone'])
+            ->map(fn (User $u) => [
+                'id' => $u->id, 'name' => $u->name, 'phone' => $u->phone,
+                // Only someone who really holds the Van Salesman role counts (vanOf checks that).
+                'is_van_salesman' => isset($vans[$u->id]) && \App\Modules\Organization\Models\Warehouse::vanOf($u->id) !== null,
+                'vehicle_id' => ($vehicles[$u->id] ?? collect())->first()?->id,
+            ]);
+
+        return response()->json(['data' => $people->values()]);
+    }
+
     public function issue(Request $request): JsonResponse
     {
         $storeId = $this->access->requireStoreId();
 
         $data = $request->validate([
             'fuel_station_id' => ['required', 'integer', Rule::exists('fuel_stations', 'id')->where('store_id', $storeId)],
-            'driver_id' => ['required', 'integer'],
+            // Who gets it: a van salesman, any other user, or someone not on the system (by name and phone).
+            'recipient_type' => ['sometimes', Rule::in(['van_salesman', 'user', 'other'])],
+            'driver_id' => ['required_unless:recipient_type,other', 'nullable', 'integer'],
+            'recipient_name' => ['required_if:recipient_type,other', 'nullable', 'string', 'max:120'],
+            'recipient_phone' => ['nullable', 'string', 'max:30'],
             'litres' => ['required', 'numeric', 'min:1', 'max:100000'],
             'price_per_litre' => ['nullable', 'integer', 'min:1', 'max:10000000'],
             'vehicle' => ['nullable', 'string', 'max:40'],
             'vehicle_id' => ['nullable', 'integer', Rule::exists('vehicles', 'id')->where('store_id', $storeId)],
             'note' => ['nullable', 'string', 'max:255'],
-        ]);
+        ], ['recipient_name.required_if' => 'Enter the name of the person getting the voucher.', 'driver_id.required_unless' => 'Choose who gets the voucher.']);
+
+        $type = $data['recipient_type'] ?? 'user';
+        $driver = $type === 'other' ? null : User::query()->visibleToActor()->findOrFail($data['driver_id']);
+        if ($type === 'van_salesman') {
+            abort_unless(\App\Modules\Organization\Models\Warehouse::vanOf($driver->id), 422, "{$driver->name} is not a van salesman. Choose Other users instead.");
+        }
 
         $voucher = $this->service->issue(
-            FuelStation::findOrFail($data['fuel_station_id']), User::query()->visibleToActor()->findOrFail($data['driver_id']),
+            FuelStation::findOrFail($data['fuel_station_id']), $driver,
             (float) $data['litres'], $data['price_per_litre'] ?? null, $data['vehicle'] ?? null, $data['note'] ?? null, $request->user(), $data['vehicle_id'] ?? null,
+            ['recipient_type' => $type, 'recipient_name' => $driver?->name ?? $data['recipient_name'], 'recipient_phone' => $driver?->phone ?? ($data['recipient_phone'] ?? null)],
         );
 
         return response()->json($voucher->load(['station:id,name,location', 'driver:id,name', 'issuer:id,name']), 201);

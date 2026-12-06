@@ -142,6 +142,10 @@ Route::prefix('v1')->group(function () {
         Route::get('audit-logs', [AuditLogController::class, 'index'])->middleware('can:audit.view');
 
         // Catalogue
+        Route::get('packaging-types', [\App\Modules\Catalogue\Http\Controllers\PackagingTypeController::class, 'index'])->middleware('can:products.view');
+        Route::post('packaging-types', [\App\Modules\Catalogue\Http\Controllers\PackagingTypeController::class, 'store'])->middleware('can:products.manage');
+        Route::put('packaging-types/{id}', [\App\Modules\Catalogue\Http\Controllers\PackagingTypeController::class, 'update'])->middleware('can:products.manage');
+        Route::delete('packaging-types/{id}', [\App\Modules\Catalogue\Http\Controllers\PackagingTypeController::class, 'destroy'])->middleware('can:products.manage');
         Route::get('product-categories', [ProductCategoryController::class, 'index'])->middleware('can:products.view');
         Route::post('product-categories', [ProductCategoryController::class, 'store'])->middleware('can:products.manage');
         Route::put('product-categories/{id}', [ProductCategoryController::class, 'update'])->middleware('can:products.manage');
@@ -152,6 +156,11 @@ Route::prefix('v1')->group(function () {
         Route::put('rebate-categories/{id}', [RebateCategoryController::class, 'update'])->middleware('can:products.manage');
         Route::delete('rebate-categories/{id}', [RebateCategoryController::class, 'destroy'])->middleware('can:products.manage');
 
+        Route::get('variation-types', [\App\Modules\Catalogue\Http\Controllers\VariationTypeController::class, 'index'])->middleware('can:products.view');
+        Route::get('variation-types/{id}', [\App\Modules\Catalogue\Http\Controllers\VariationTypeController::class, 'show'])->middleware('can:products.view');
+        Route::post('variation-types', [\App\Modules\Catalogue\Http\Controllers\VariationTypeController::class, 'store'])->middleware('can:products.manage');
+        Route::put('variation-types/{id}', [\App\Modules\Catalogue\Http\Controllers\VariationTypeController::class, 'update'])->middleware('can:products.manage');
+        Route::delete('variation-types/{id}', [\App\Modules\Catalogue\Http\Controllers\VariationTypeController::class, 'destroy'])->middleware('can:products.manage');
         Route::get('units', [UnitController::class, 'index'])->middleware('can:products.view');
         Route::post('units/bulk', [UnitController::class, 'bulk'])->middleware('can:products.manage');
         Route::post('units', [UnitController::class, 'store'])->middleware('can:products.manage');
@@ -170,6 +179,7 @@ Route::prefix('v1')->group(function () {
         Route::get('products/{id}', [ProductController::class, 'show'])->middleware('can:products.view');
         Route::put('products/{id}', [ProductController::class, 'update'])->middleware('can:products.manage');
         Route::delete('products/{id}', [ProductController::class, 'destroy'])->middleware('can:products.manage');
+        Route::get('products/{id}/stats', [ProductController::class, 'stats'])->middleware('can:products.view');
         Route::get('products/{id}/history', [ProductController::class, 'history'])->middleware('can:inventory.view');
         Route::get('products/{id}/image', [ProductController::class, 'image'])->middleware('can:products.view');
         Route::post('products/{id}/image', [ProductController::class, 'uploadImage'])->middleware('can:products.manage');
@@ -357,6 +367,7 @@ Route::prefix('v1')->group(function () {
         Route::get('fuel-stations/{id}/entries', [FuelController::class, 'entries'])->middleware('can:fuel.view');
         Route::get('fuel-vouchers', [FuelController::class, 'vouchers'])->middleware('can:fuel.view');
         Route::post('fuel-vouchers', [FuelController::class, 'issue'])->middleware('can:fuel.manage');
+        Route::get('fuel-vouchers/people', [FuelController::class, 'people'])->middleware('can:fuel.manage');
         Route::get('fuel-vouchers/{id}', [FuelController::class, 'showVoucher'])->middleware('can:fuel.view');
         Route::post('fuel-vouchers/{id}/void', [FuelController::class, 'void'])->middleware('can:fuel.manage');
 

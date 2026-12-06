@@ -73,6 +73,40 @@ class TripService
     }
 
     /**
+     * Someone given the Van Salesman role somewhere else (the Users page) gets a van too, so they show on the Van Salesmen
+     * page and can be loaded. A van they had before (unlinked when they left the role) is given back rather than duplicated.
+     */
+    public function ensureVan(User $user): Warehouse
+    {
+        if ($van = Warehouse::withoutGlobalScopes()->where('type', 'van')->where('assigned_user_id', $user->id)->first()) {
+            return $van;
+        }
+
+        $old = Warehouse::withoutGlobalScopes()->where('store_id', $user->store_id)->where('type', 'van')
+            ->whereNull('assigned_user_id')->where('code', 'VAN-'.$user->id)->first();
+        if ($old) {
+            $old->forceFill(['assigned_user_id' => $user->id, 'is_active' => true])->save();
+
+            return $old;
+        }
+
+        $branchId = $user->branch_id
+            ?? (\Illuminate\Support\Facades\Schema::hasTable('user_branches') ? DB::table('user_branches')->where('user_id', $user->id)->value('branch_id') : null)
+            ?? Branch::withoutGlobalScopes()->where('store_id', $user->store_id)->where('is_active', true)->orderBy('id')->value('id');
+        abort_unless($branchId, 422, 'Add a branch first: a van salesman\'s van belongs to a branch.');
+
+        $code = 'VAN-'.$user->id;
+        if (DB::table('warehouses')->where('store_id', $user->store_id)->where('code', $code)->exists()) {
+            $code .= '-'.substr((string) time(), -4); // an old, deleted van still holds the usual code
+        }
+
+        return Warehouse::withoutGlobalScopes()->create([
+            'store_id' => $user->store_id, 'branch_id' => $branchId, 'name' => "{$user->name}'s van", 'code' => $code,
+            'type' => 'van', 'assigned_user_id' => $user->id, 'is_default' => false, 'is_active' => true,
+        ]);
+    }
+
+    /**
      * Gives a card machine to a van salesman for good (until it is taken back): their card and POS-transfer payments go on it
      * whether or not they have stock out. Null takes their machine back.
      */

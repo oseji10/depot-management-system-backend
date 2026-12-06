@@ -99,8 +99,8 @@ class ReturnService
                 $this->bundles->move($warehouse, $line->product_id, $status, $base, 'sale_return', [
                     'source' => $return, 'reference' => $return->number, 'note' => "Return on {$sale->number}: {$data['reason']}", 'user_id' => $actor->id,
                     'idempotency_key' => "salereturn:{$return->id}:{$k}",
-                ]);
-                $this->bundles->add($sale->store_id, $line->product_id, $base, $cost);
+                ], $line->unit_id);
+                $this->bundles->add($sale->store_id, $line->product_id, $base, $cost, $line->unit_id);
             }
 
             $this->posting->saleReturn($return, $actor);

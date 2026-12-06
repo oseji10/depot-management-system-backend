@@ -12,6 +12,10 @@ use Illuminate\Support\Facades\Schema;
 /**
  * Stock and cost for anything sold: an ordinary product moves itself, a bundle moves the products inside it.
  * Every sale, void and return goes through here, so a bundle never holds stock of its own.
+ *
+ * A product can also be sold as a Group (a mix of products sold as one item) next to its own single item and packs.
+ * Only a line sold in that group option moves the products inside the group; the product's other options move itself.
+ * So callers pass the unit the line was sold in.
  */
 class BundleStock
 {
@@ -23,32 +27,37 @@ class BundleStock
     }
 
     /** @return array<int, int>|null */
-    public function components(int $productId, bool $strict = true): ?array
+    public function components(int $productId, bool $strict = true, ?int $unitId = null): ?array
     {
-        if (array_key_exists($productId, $this->cache)) {
-            abort_if($strict && $this->cache[$productId] === [], 422, 'This bundle has no products in it yet.');
+        $key = $productId.':'.($unitId ?? '-');
+        if (array_key_exists($key, $this->cache)) {
+            abort_if($strict && $this->cache[$key] === [], 422, 'This group has no products in it yet.');
 
-            return $this->cache[$productId];
+            return $this->cache[$key];
         }
 
-        if (! Schema::hasColumn('products', 'is_bundle') || ! DB::table('products')->where('id', $productId)->value('is_bundle')) {
-            return $this->cache[$productId] = null;
+        $whole = Schema::hasColumn('products', 'is_bundle') && DB::table('products')->where('id', $productId)->value('is_bundle');
+        $group = ! $whole && $unitId !== null && Schema::hasColumn('product_units', 'is_group')
+            && DB::table('product_units')->where('product_id', $productId)->where('unit_id', $unitId)->where('is_group', true)->exists();
+
+        if (! $whole && ! $group) {
+            return $this->cache[$key] = null;
         }
 
         $parts = DB::table('product_bundle_items')->where('bundle_id', $productId)
             ->selectRaw('product_id, SUM(base_quantity) AS qty')->groupBy('product_id')->pluck('qty', 'product_id')
             ->map(fn ($v) => (int) $v)->all();
 
-        $this->cache[$productId] = $parts;
-        abort_if($strict && $parts === [], 422, 'This bundle has no products in it yet.');
+        $this->cache[$key] = $parts;
+        abort_if($strict && $parts === [], 422, 'This group has no products in it yet.');
 
         return $parts;
     }
 
     /** Signed quantity of the product sold (in its smallest unit). For a bundle, each item moves by quantity × its share. */
-    public function move(Warehouse $warehouse, int $productId, string $status, int $quantity, string $type, array $meta = []): void
+    public function move(Warehouse $warehouse, int $productId, string $status, int $quantity, string $type, array $meta = [], ?int $unitId = null): void
     {
-        $parts = $this->components($productId);
+        $parts = $this->components($productId, true, $unitId);
 
         if ($parts === null) {
             $this->stock->move($warehouse, $productId, $status, $quantity, $type, $meta);
@@ -61,16 +70,16 @@ class BundleStock
         foreach ($parts as $componentId => $per) {
             $this->stock->move($warehouse, $componentId, $status, $quantity * $per, $type, [
                 ...$meta,
-                'note' => trim(($meta['note'] ?? '').' (in bundle '.($bundle?->name ?? '#'.$productId).')'),
+                'note' => trim(($meta['note'] ?? '').' (in '.($bundle?->is_bundle ? 'bundle' : 'group').' '.($bundle?->name ?? '#'.$productId).')'),
                 'idempotency_key' => isset($meta['idempotency_key']) ? "{$meta['idempotency_key']}:c{$componentId}" : null,
             ]);
         }
     }
 
     /** Cost of what leaves stock: a bundle costs the sum of its items. */
-    public function issue(int $storeId, int $productId, int $quantity): int
+    public function issue(int $storeId, int $productId, int $quantity, ?int $unitId = null): int
     {
-        $parts = $this->components($productId);
+        $parts = $this->components($productId, true, $unitId);
 
         if ($parts === null) {
             return $this->costing->issue($storeId, $productId, $quantity);
@@ -85,9 +94,9 @@ class BundleStock
     }
 
     /** Put cost back with returned goods, shared between a bundle's items in proportion to what they are worth now. */
-    public function add(int $storeId, int $productId, int $quantity, int $value): void
+    public function add(int $storeId, int $productId, int $quantity, int $value, ?int $unitId = null): void
     {
-        $parts = $this->components($productId);
+        $parts = $this->components($productId, true, $unitId);
 
         if ($parts === null) {
             $this->costing->add($storeId, $productId, $quantity, $value);
@@ -118,12 +127,12 @@ class BundleStock
      * @param  array<int, int>|\ArrayAccess  $stock
      * @return array<int, int>
      */
-    public function available(iterable $bundleIds, $stock): array
+    public function available(iterable $bundleIds, $stock, ?array $groupUnits = null): array
     {
         $out = [];
 
         foreach ($bundleIds as $id) {
-            $parts = $this->components($id, false) ?? [];
+            $parts = $this->components($id, false, $groupUnits[$id] ?? null) ?? [];
             $out[$id] = $parts === [] ? 0 : (int) min(array_map(fn ($c, $per) => intdiv(max(0, (int) ($stock[$c] ?? 0)), max(1, $per)), array_keys($parts), $parts));
         }
 

@@ -47,11 +47,16 @@ class PosCatalogue
             ->orderBy('name')->get();
 
         // A bundle's stock is how many can be made from what is on the shelf here.
+        $bundles = app(\App\Modules\Catalogue\Services\BundleStock::class);
         $bundleIds = $products->filter(fn (Product $p) => $p->is_bundle)->pluck('id');
-        $bundleStock = $bundleIds->isEmpty() ? [] : app(\App\Modules\Catalogue\Services\BundleStock::class)->available($bundleIds, $stock->all());
+        $bundleStock = $bundleIds->isEmpty() ? [] : $bundles->available($bundleIds, $stock->all());
+        // Same for a product's Group option (a mix of products sold as one): how many groups the shelf can make.
+        $groupUnits = $products->filter(fn (Product $p) => ! $p->is_bundle && ($p->sells_group ?? false))
+            ->mapWithKeys(fn (Product $p) => [$p->id => $p->units->firstWhere('is_group', true)?->unit_id])->filter();
+        $groupStock = $groupUnits->isEmpty() ? [] : $bundles->available($groupUnits->keys(), $stock->all(), $groupUnits->all());
 
-        $rows = $products->map(function (Product $p) use ($effective, $stock, $bundleStock) {
-            $units = $p->units->filter(fn ($u) => isset($effective[$u->id]))->map(function ($u) use ($effective) {
+        $rows = $products->map(function (Product $p) use ($effective, $stock, $bundleStock, $groupStock) {
+            $units = $p->units->filter(fn ($u) => isset($effective[$u->id]) && $p->sells($u))->map(function ($u) use ($effective, $groupStock, $p) {
                 $price = $effective[$u->id];
 
                 return [
@@ -59,6 +64,8 @@ class PosCatalogue
                     'factor' => $u->factor, 'barcode' => $u->barcode, 'price' => Money::kobo($price['price']),
                     'original_price' => $price['original_price'] !== null ? Money::kobo($price['original_price']) : null,
                     'is_promo' => $price['is_promo'],
+                    // A Group option sells from the products inside it: its own count of how many can be made.
+                    'is_group' => (bool) ($u->is_group ?? false), 'stock' => ($u->is_group ?? false) ? (int) ($groupStock[$p->id] ?? 0) : null,
                 ];
             })->values();
 

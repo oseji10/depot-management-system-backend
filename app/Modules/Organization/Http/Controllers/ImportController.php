@@ -43,10 +43,15 @@ class ImportController extends Controller
             'category_id' => ['nullable', 'integer', Rule::exists('product_categories', 'id')->where('store_id', $storeId)],
             'base_unit_id' => ['nullable', 'integer', Rule::exists('units', 'id')->where('store_id', $storeId)],
             'warehouse_id' => ['nullable', 'integer', Rule::exists('warehouses', 'id')->where('store_id', $storeId)],
+            // How new products are sold when the file does not say (its Sold as column wins).
+            'sold_as' => ['sometimes', 'array'],
+            'sold_as.*' => [Rule::in(['single', 'variations', 'group'])],
+            'variation_type_id' => ['nullable', 'integer', Rule::exists('variation_types', 'id')->where('store_id', $storeId)],
         ]);
 
         // Products only: no opening stock (stock comes in through a goods receipt or a stock count).
-        $importer = new ProductImporter($storeId, $request->user(), $data['category_id'] ?? null, $data['base_unit_id'] ?? null, null);
+        $importer = new ProductImporter($storeId, $request->user(), $data['category_id'] ?? null, $data['base_unit_id'] ?? null, null,
+            $data['sold_as'] ?? ['single'], $data['variation_type_id'] ?? null);
 
         return $this->tracked($request, 'products', fn () => $importer->run($data['rows']), count($data['rows']));
     }

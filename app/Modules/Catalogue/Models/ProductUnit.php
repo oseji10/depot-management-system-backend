@@ -12,11 +12,11 @@ class ProductUnit extends Model
 {
     use Auditable, BelongsToStore;
 
-    protected $fillable = ['store_id', 'product_id', 'unit_id', 'factor', 'quantity', 'barcode', 'is_base', 'is_active'];
+    protected $fillable = ['store_id', 'product_id', 'unit_id', 'factor', 'quantity', 'barcode', 'is_base', 'is_group', 'is_active'];
 
     protected function casts(): array
     {
-        return ['factor' => 'integer', 'is_base' => 'boolean', 'is_active' => 'boolean'];
+        return ['factor' => 'integer', 'is_base' => 'boolean', 'is_group' => 'boolean', 'is_active' => 'boolean'];
     }
 
     public function product(): BelongsTo

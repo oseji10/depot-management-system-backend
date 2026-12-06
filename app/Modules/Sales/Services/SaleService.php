@@ -115,9 +115,9 @@ class SaleService
                 $this->bundles->move($warehouse, $line['product_id'], StockStatus::SALEABLE, -$base, 'sale', [
                     'source' => $sale, 'reference' => $sale->number, 'user_id' => $actor->id,
                     'idempotency_key' => "sale:{$sale->id}:{$line['product_id']}:{$line['unit_id']}:{$line['index']}",
-                ]);
+                ], $line['unit_id']);
 
-                $cost = $this->bundles->issue($storeId, $line['product_id'], $base);
+                $cost = $this->bundles->issue($storeId, $line['product_id'], $base, $line['unit_id']);
                 $cogs += $cost;
 
                 $sale->lines()->create([
@@ -242,7 +242,7 @@ class SaleService
                 $this->bundles->move($warehouse, $line->product_id, StockStatus::SALEABLE, $line->quantity * $line->factor, 'sale_void', [
                     'source' => $sale, 'reference' => $sale->number, 'note' => "Void: {$reason}", 'user_id' => $actor->id,
                     'idempotency_key' => "sale:{$sale->id}:line:{$line->id}:void",
-                ]);
+                ], $line->unit_id);
             }
 
             $this->posting->reverse($sale, $actor, $reason);
@@ -339,6 +339,10 @@ class SaleService
             $product = $products[$l['product_id']] ?? throw ValidationException::withMessages(["lines.$i.product_id" => 'This product is not available for sale.']);
             $unit = ($units[$product->id] ?? collect())->firstWhere('unit_id', $l['unit_id'])
                 ?? throw ValidationException::withMessages(["lines.$i.unit_id" => "{$product->name} is not sold in that unit."]);
+            // Regular, Variation and Group can each be switched off on the product.
+            if (! $product->sells($unit)) {
+                throw ValidationException::withMessages(["lines.$i.unit_id" => "{$product->name} is not being sold as {$unit->unit?->name} right now. Switch it on in the product's settings."]);
+            }
 
             $price = $effective[$unit->id] ?? throw ValidationException::withMessages(["lines.$i.unit_id" => "{$product->name} has no price for that unit. Set it in a price list."]);
             $list = Money::kobo($price['price']);

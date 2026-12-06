@@ -50,9 +50,13 @@ class FuelService
         });
     }
 
-    public function issue(FuelStation $station, User $driver, float $litres, ?int $pricePerLitre, ?string $vehicle, ?string $note, User $actor, ?int $vehicleId = null): FuelVoucher
+    /**
+     * @param  User|null  $driver  null for someone who is not on the system ($recipient carries their name and phone)
+     * @param  array{recipient_type?: string, recipient_name?: ?string, recipient_phone?: ?string}  $recipient
+     */
+    public function issue(FuelStation $station, ?User $driver, float $litres, ?int $pricePerLitre, ?string $vehicle, ?string $note, User $actor, ?int $vehicleId = null, array $recipient = []): FuelVoucher
     {
-        return DB::transaction(function () use ($station, $driver, $litres, $pricePerLitre, $vehicle, $note, $actor, $vehicleId) {
+        return DB::transaction(function () use ($station, $driver, $litres, $pricePerLitre, $vehicle, $note, $actor, $vehicleId, $recipient) {
             $station = FuelStation::lockForUpdate()->findOrFail($station->id);
 
             abort_unless($station->is_active, 422, 'This fuel station is switched off.');
@@ -72,16 +76,20 @@ class FuelService
                 throw ValidationException::withMessages(['litres' => sprintf('Only ₦%s is left with %s, which is less than this voucher costs. Top the station up first.', number_format(max(0, $station->balance()) / 100), $station->name)]);
             }
 
-            $van = Warehouse::vanOf($driver->id);
+            $van = $driver ? Warehouse::vanOf($driver->id) : null;
             $trip = $van ? Trip::withoutGlobalScopes()->where('van_warehouse_id', $van->id)->where('status', 'open')->first() : null;
-            $branchId = $van?->branch_id ?? $driver->branch_id ?? $actor->branch_id
+            $branchId = $van?->branch_id ?? $driver?->branch_id ?? $actor->branch_id
                 ?? Warehouse::withoutGlobalScopes()->where('store_id', $station->store_id)->value('branch_id');
 
             // A registered vehicle wins over free text, and the voucher follows the trip's vehicle when none is named.
             $registered = $vehicleId ? \App\Modules\Fleet\Models\Vehicle::find($vehicleId) : ($trip?->vehicle_id ? \App\Modules\Fleet\Models\Vehicle::find($trip->vehicle_id) : null);
 
             $voucher = FuelVoucher::create([
-                'store_id' => $station->store_id, 'branch_id' => $branchId, 'fuel_station_id' => $station->id, 'driver_id' => $driver->id,
+                'store_id' => $station->store_id, 'branch_id' => $branchId, 'fuel_station_id' => $station->id, 'driver_id' => $driver?->id,
+                ...(\Illuminate\Support\Facades\Schema::hasColumn('fuel_vouchers', 'recipient_type') ? [
+                    'recipient_type' => $recipient['recipient_type'] ?? ($van ? 'van_salesman' : 'user'),
+                    'recipient_name' => $recipient['recipient_name'] ?? $driver?->name, 'recipient_phone' => $recipient['recipient_phone'] ?? $driver?->phone,
+                ] : []),
                 'trip_id' => $trip?->id, 'number' => $this->numbers->next($station->store_id, 'FV'), 'code' => $this->code($station->store_id),
                 'litres' => $litres, 'price_per_litre' => $price, 'amount' => $amount, 'amount_used' => $amount,
                 'vehicle_id' => $registered?->id, 'vehicle' => $registered?->reg_no ?? $vehicle ?? $van?->name, 'status' => 'issued', 'note' => $note, 'issued_by' => $actor->id,

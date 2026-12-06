@@ -79,6 +79,11 @@ class UserController extends Controller
             app(PermissionRegistrar::class)->setPermissionsTeamId($storeId);
             $user->syncRoles($roles->all());
 
+            // Made a van salesman here (not on the Van Salesmen page): give them a van so they show there and can be loaded.
+            if ($roles->contains(fn (Role $r) => $r->system_key === 'van_salesman')) {
+                app(\App\Modules\FieldSales\Services\TripService::class)->ensureVan($user);
+            }
+
             return $user;
         });
 
@@ -167,7 +172,9 @@ class UserController extends Controller
 
                 // No longer a van salesman (none of their roles is Van Salesman): give the van back, so the van and its stock
                 // can go to someone else. Only the link to this person is removed.
-                if (! $roles->contains(fn (Role $r) => $r->system_key === 'van_salesman')) {
+                if ($roles->contains(fn (Role $r) => $r->system_key === 'van_salesman')) {
+                    app(\App\Modules\FieldSales\Services\TripService::class)->ensureVan($user->fresh());
+                } else {
                     \App\Modules\Organization\Models\Warehouse::withoutGlobalScopes()->where('type', 'van')
                         ->where('assigned_user_id', $user->id)->update(['assigned_user_id' => null]);
                 }
