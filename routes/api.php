@@ -364,6 +364,7 @@ Route::prefix('v1')->group(function () {
         Route::put('fuel-stations/{id}', [FuelController::class, 'updateStation'])->middleware('can:fuel.manage');
         Route::delete('fuel-stations/{id}', [FuelController::class, 'destroyStation'])->middleware('can:fuel.manage');
         Route::post('fuel-stations/{id}/top-up', [FuelController::class, 'topUp'])->middleware('can:fuel.manage');
+        Route::get('fuel-history', [FuelController::class, 'history'])->middleware('can:fuel.view');
         Route::get('fuel-stations/{id}/entries', [FuelController::class, 'entries'])->middleware('can:fuel.view');
         Route::get('fuel-vouchers', [FuelController::class, 'vouchers'])->middleware('can:fuel.view');
         Route::post('fuel-vouchers', [FuelController::class, 'issue'])->middleware('can:fuel.manage');

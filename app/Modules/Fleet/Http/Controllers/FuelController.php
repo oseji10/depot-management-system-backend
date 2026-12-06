@@ -79,6 +79,63 @@ class FuelController extends Controller
         return response()->json($station->entries()->orderByDesc('id')->limit(100)->get());
     }
 
+    /**
+     * Top-up history for every station: per station, what was topped up and used in the period and what is left now
+     * (money and litres), plus every entry (top-ups, vouchers drawn, vouchers voided back) for the period.
+     */
+    public function history(Request $request): JsonResponse
+    {
+        $data = $request->validate([
+            'from' => ['nullable', 'date_format:Y-m-d'], 'to' => ['nullable', 'date_format:Y-m-d'],
+            'fuel_station_id' => ['nullable', 'integer'], 'type' => ['nullable', Rule::in(['top_up', 'redeemed', 'reversal'])],
+            'page' => ['nullable', 'integer', 'min:1'],
+        ]);
+        $from = $data['from'] ?? now()->startOfMonth()->toDateString();
+        $to = $data['to'] ?? now()->toDateString();
+        $station = $data['fuel_station_id'] ?? null;
+
+        $inPeriod = fn () => \App\Modules\Fleet\Models\FuelStationEntry::query()->whereBetween('entry_date', [$from, $to])
+            ->when($station, fn ($q, $v) => $q->where('fuel_station_id', $v));
+
+        $period = $inPeriod()->groupBy('fuel_station_id', 'type')
+            ->selectRaw('fuel_station_id, type, COUNT(*) AS n, SUM(amount) AS amount, SUM(COALESCE(litres, 0)) AS litres, MAX(entry_date) AS last_on')
+            ->get()->groupBy('fuel_station_id');
+        $now = \App\Modules\Fleet\Models\FuelStationEntry::query()->groupBy('fuel_station_id')
+            ->selectRaw('fuel_station_id, SUM(amount) AS amount, SUM(COALESCE(litres, 0)) AS litres, COUNT(litres) AS with_litres')->get()->keyBy('fuel_station_id');
+        $lastTopUp = \App\Modules\Fleet\Models\FuelStationEntry::query()->where('type', 'top_up')->groupBy('fuel_station_id')
+            ->selectRaw('fuel_station_id, MAX(entry_date) AS on_date')->pluck('on_date', 'fuel_station_id');
+
+        $stations = FuelStation::query()->when($station, fn ($q, $v) => $q->whereKey($v))->orderBy('name')->get()->map(function (FuelStation $s) use ($period, $now, $lastTopUp) {
+            $rows = ($period[$s->id] ?? collect())->keyBy('type');
+            $f = fn (string $type, string $col) => $rows->has($type) ? (float) $rows[$type]->{$col} : 0;
+
+            return [
+                'id' => $s->id, 'name' => $s->name, 'location' => $s->location, 'is_active' => (bool) $s->is_active,
+                'topped_up' => (int) $f('top_up', 'amount'), 'topped_up_litres' => round($f('top_up', 'litres'), 2), 'top_ups' => (int) $f('top_up', 'n'),
+                // Vouchers drawn, less vouchers voided back.
+                'used' => (int) (-$f('redeemed', 'amount') - $f('reversal', 'amount')), 'used_litres' => round(-$f('redeemed', 'litres') - $f('reversal', 'litres'), 2),
+                'vouchers' => (int) $f('redeemed', 'n'),
+                'left' => (int) ($now[$s->id]->amount ?? 0), 'left_litres' => round((float) ($now[$s->id]->litres ?? 0), 2),
+                'tracks_litres' => (int) ($now[$s->id]->with_litres ?? 0) > 0,
+                'last_top_up' => $lastTopUp[$s->id] ?? null,
+            ];
+        })->values();
+
+        $entries = $inPeriod()->with(['station:id,name', 'creator:id,name', 'voucher:id,number,recipient_name,driver_id', 'voucher.driver:id,name'])
+            ->when($data['type'] ?? null, fn ($q, $v) => $q->where('type', $v))
+            ->orderByDesc('entry_date')->orderByDesc('id')->paginate(50);
+
+        return response()->json([
+            'from' => $from, 'to' => $to, 'stations' => $stations,
+            'totals' => [
+                'topped_up' => $stations->sum('topped_up'), 'topped_up_litres' => round($stations->sum('topped_up_litres'), 2), 'top_ups' => $stations->sum('top_ups'),
+                'used' => $stations->sum('used'), 'used_litres' => round($stations->sum('used_litres'), 2), 'vouchers' => $stations->sum('vouchers'),
+                'left' => $stations->sum('left'), 'left_litres' => round($stations->sum('left_litres'), 2),
+            ],
+            'entries' => $entries,
+        ]);
+    }
+
     // ---- vouchers ----
 
     public function vouchers(Request $request): JsonResponse
