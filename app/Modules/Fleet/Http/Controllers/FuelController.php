@@ -137,40 +137,76 @@ class FuelController extends Controller
     }
 
     /**
-     * Fuel usage at a glance: litres and money used per month (last 6 months), and this month's biggest users by person
-     * and by vehicle. "Used" is vouchers issued less vouchers voided.
+     * Fuel usage for a period: one calendar month (?month=2026-11) or the last 1, 3, 6 or 12 months (?period=6, the
+     * default). Gives the total, the same-length period before it (to compare), a bar per day (one month) or per month,
+     * and the people and vehicles that used the most. "Used" is vouchers issued less vouchers voided.
      */
-    public function usage(): JsonResponse
+    public function usage(Request $request): JsonResponse
     {
-        $from = now()->startOfMonth()->subMonths(5)->toDateString();
-        $perDay = \App\Modules\Fleet\Models\FuelStationEntry::query()->whereIn('type', ['redeemed', 'reversal'])->where('entry_date', '>=', $from)
-            ->groupBy('entry_date')->selectRaw('entry_date, SUM(amount) AS amount, SUM(COALESCE(litres, 0)) AS litres')->get();
-        $byMonth = $perDay->groupBy(fn ($r) => substr((string) ($r->entry_date instanceof \DateTimeInterface ? $r->entry_date->format('Y-m-d') : $r->entry_date), 0, 7));
-        $months = collect(range(5, 0))->map(function ($ago) use ($byMonth) {
-            $m = now()->startOfMonth()->subMonths($ago)->format('Y-m');
-            $rows = $byMonth[$m] ?? collect();
+        $data = $request->validate([
+            'month' => ['nullable', 'date_format:Y-m'],
+            'period' => ['nullable', 'integer', Rule::in([1, 3, 6, 12])],
+        ]);
+        if (! empty($data['month'])) {
+            $from = \Illuminate\Support\Carbon::createFromFormat('Y-m-d', $data['month'].'-01')->startOfDay();
+            $to = $from->copy()->endOfMonth();
+            $prevFrom = $from->copy()->subMonthNoOverflow();
+            $prevTo = $prevFrom->copy()->endOfMonth();
+            $byDay = true;
+            $label = $from->format('F Y');
+        } else {
+            $n = (int) ($data['period'] ?? 6);
+            $to = now()->endOfDay();
+            // 1 month = the last 30 days or so (same day last month to today); longer periods start on the 1st.
+            $from = $n === 1 ? now()->subMonthNoOverflow()->addDay()->startOfDay() : now()->startOfMonth()->subMonths($n - 1);
+            $days = $from->diffInDays($to) + 1;
+            $prevTo = $from->copy()->subDay()->endOfDay();
+            $prevFrom = $n === 1 ? $prevTo->copy()->subDays((int) $days - 1)->startOfDay() : $from->copy()->subMonths($n);
+            $byDay = $n === 1;
+            $label = $n === 1 ? 'Last 1 month' : "Last {$n} months";
+        }
 
-            return ['month' => $m, 'amount' => (int) -$rows->sum('amount'), 'litres' => round(-(float) $rows->sum('litres'), 2)];
-        })->values();
+        $entries = fn ($a, $b) => \App\Modules\Fleet\Models\FuelStationEntry::query()->whereIn('type', ['redeemed', 'reversal'])
+            ->whereBetween('entry_date', [$a->toDateString(), $b->toDateString()]);
+        $vouchers = fn ($a, $b) => FuelVoucher::query()->where('fuel_vouchers.status', '!=', 'cancelled')->whereBetween('fuel_vouchers.created_at', [$a, $b]);
+        $total = function ($a, $b) use ($entries, $vouchers) {
+            $r = $entries($a, $b)->selectRaw('SUM(amount) AS amount, SUM(COALESCE(litres, 0)) AS litres')->first();
+            $amount = (int) -($r->amount ?? 0);
+            $litres = round(-(float) ($r->litres ?? 0), 2);
 
-        $start = now()->startOfMonth();
-        $live = fn () => FuelVoucher::query()->where('fuel_vouchers.status', '!=', 'cancelled')->where('fuel_vouchers.created_at', '>=', $start);
-        $people = $live()->leftJoin('users', 'users.id', '=', 'fuel_vouchers.driver_id')
-            ->selectRaw('COALESCE(users.name, fuel_vouchers.recipient_name) AS name, SUM(fuel_vouchers.litres) AS litres, SUM(COALESCE(fuel_vouchers.amount_used, fuel_vouchers.amount)) AS amount, COUNT(*) AS vouchers')
-            ->groupByRaw('COALESCE(users.name, fuel_vouchers.recipient_name)')->orderByDesc('amount')->limit(5)->get()
+            return ['amount' => $amount, 'litres' => $litres, 'vouchers' => (int) $vouchers($a, $b)->count(),
+                'average_price' => $litres > 0 ? (int) round($amount / $litres) : null];
+        };
+
+        // Bars: one per day for a single month, else one per month.
+        $perDay = $entries($from, $to)->groupBy('entry_date')->selectRaw('entry_date, SUM(amount) AS amount, SUM(COALESCE(litres, 0)) AS litres')->get()
+            ->map(fn ($r) => ['d' => substr((string) ($r->entry_date instanceof \DateTimeInterface ? $r->entry_date->format('Y-m-d') : $r->entry_date), 0, 10), 'amount' => (int) $r->amount, 'litres' => (float) $r->litres]);
+        $points = [];
+        $cursor = $from->copy()->startOfDay();
+        while ($cursor <= $to) {
+            $key = $byDay ? $cursor->format('Y-m-d') : $cursor->format('Y-m');
+            $points[$key] ??= ['key' => $key, 'amount' => 0, 'litres' => 0.0];
+            $cursor = $byDay ? $cursor->addDay() : $cursor->startOfMonth()->addMonth();
+        }
+        foreach ($perDay as $r) {
+            $key = $byDay ? $r['d'] : substr($r['d'], 0, 7);
+            if (isset($points[$key])) {
+                $points[$key]['amount'] -= $r['amount'];
+                $points[$key]['litres'] = round($points[$key]['litres'] - $r['litres'], 2);
+            }
+        }
+
+        $top = fn ($q, string $name, string $group) => $q->selectRaw("{$name} AS name, SUM(fuel_vouchers.litres) AS litres, SUM(COALESCE(fuel_vouchers.amount_used, fuel_vouchers.amount)) AS amount, COUNT(*) AS vouchers")
+            ->groupByRaw($group)->orderByDesc('amount')->limit(5)->get()
             ->map(fn ($r) => ['name' => $r->name ?? 'Unknown', 'litres' => round((float) $r->litres, 2), 'amount' => (int) $r->amount, 'vouchers' => (int) $r->vouchers]);
-        $vehicles = $live()->whereNotNull('fuel_vouchers.vehicle')
-            ->selectRaw('fuel_vouchers.vehicle AS name, SUM(fuel_vouchers.litres) AS litres, SUM(COALESCE(fuel_vouchers.amount_used, fuel_vouchers.amount)) AS amount, COUNT(*) AS vouchers')
-            ->groupBy('fuel_vouchers.vehicle')->orderByDesc('amount')->limit(5)->get()
-            ->map(fn ($r) => ['name' => $r->name, 'litres' => round((float) $r->litres, 2), 'amount' => (int) $r->amount, 'vouchers' => (int) $r->vouchers]);
-
-        $thisMonth = $months->last();
-        $lastMonth = $months->get(4);
+        $people = $top($vouchers($from, $to)->leftJoin('users', 'users.id', '=', 'fuel_vouchers.driver_id'), 'COALESCE(users.name, fuel_vouchers.recipient_name)', 'COALESCE(users.name, fuel_vouchers.recipient_name)');
+        $vehicles = $top($vouchers($from, $to)->whereNotNull('fuel_vouchers.vehicle'), 'fuel_vouchers.vehicle', 'fuel_vouchers.vehicle');
 
         return response()->json([
-            'months' => $months,
-            'this_month' => $thisMonth + ['vouchers' => (int) $live()->count(), 'average_price' => $thisMonth['litres'] > 0 ? (int) round($thisMonth['amount'] / $thisMonth['litres']) : null],
-            'last_month' => $lastMonth,
+            'label' => $label, 'from' => $from->toDateString(), 'to' => $to->toDateString(), 'by' => $byDay ? 'day' : 'month',
+            'total' => $total($from, $to),
+            'previous' => $total($prevFrom, $prevTo) + ['from' => $prevFrom->toDateString(), 'to' => $prevTo->toDateString()],
+            'points' => array_values($points),
             'top_people' => $people, 'top_vehicles' => $vehicles,
         ]);
     }

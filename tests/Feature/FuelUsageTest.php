@@ -32,10 +32,29 @@ class FuelUsageTest extends TestCase
         $this->assertSame([9_000_000, 900_000, 8_100_000], [$h['topped_up'], $h['used'], $h['left']]);
 
         $u = $this->getJson('/api/v1/fuel-usage')->assertOk()->json();
-        $this->assertCount(6, $u['months']);
-        $this->assertSame(900_000, $u['this_month']['amount']);
-        $this->assertEquals(10, $u['this_month']['litres']);
+        $this->assertSame('month', $u['by']);
+        $this->assertCount(6, $u['points']);
+        $this->assertSame(900_000, $u['total']['amount']);
+        $this->assertEquals(10, $u['total']['litres']);
+        $this->assertSame(1, $u['total']['vouchers']);
+        $this->assertSame(90_000, $u['total']['average_price']);
         $this->assertSame('Ali', $u['top_people'][0]['name']);
         $this->assertSame('KJA-1', $u['top_vehicles'][0]['name']);
+
+        foreach ([1 => 'day', 3 => 'month', 12 => 'month'] as $n => $by) {
+            $p = $this->getJson("/api/v1/fuel-usage?period={$n}")->assertOk()->json();
+            $this->assertSame($by, $p['by']);
+            $this->assertSame(900_000, $p['total']['amount']);
+            $this->assertSame(0, $p['previous']['amount']);
+        }
+        $this->assertCount(12, $this->getJson('/api/v1/fuel-usage?period=12')->json('points'));
+
+        $m = $this->getJson('/api/v1/fuel-usage?month='.now()->format('Y-m'))->assertOk()->json();
+        $this->assertSame('day', $m['by']);
+        $this->assertCount(now()->daysInMonth, $m['points']);
+        $this->assertSame(900_000, $m['total']['amount']);
+        $this->assertEquals(10, collect($m['points'])->sum('litres'));
+        $this->assertSame(0, $this->getJson('/api/v1/fuel-usage?month='.now()->subMonthNoOverflow()->format('Y-m'))->json('total.amount'));
+        $this->getJson('/api/v1/fuel-usage?period=5')->assertStatus(422);
     }
 }
