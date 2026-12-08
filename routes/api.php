@@ -176,6 +176,8 @@ Route::prefix('v1')->group(function () {
         Route::post('products', [ProductController::class, 'store'])->middleware('can:products.manage');
         Route::post('products/bulk-unit', [ProductController::class, 'bulkUnit'])->middleware('can:products.manage');
         Route::get('products/history', [ProductController::class, 'ledger'])->middleware('can:inventory.view');
+        Route::get('products/summary', [ProductController::class, 'summary'])->middleware('can:products.view');
+        Route::get('products/price-history', [ProductController::class, 'priceHistory'])->middleware('can:products.view');
         Route::get('products/{id}', [ProductController::class, 'show'])->middleware('can:products.view');
         Route::put('products/{id}', [ProductController::class, 'update'])->middleware('can:products.manage');
         Route::delete('products/{id}', [ProductController::class, 'destroy'])->middleware('can:products.manage');
@@ -365,6 +367,7 @@ Route::prefix('v1')->group(function () {
         Route::delete('fuel-stations/{id}', [FuelController::class, 'destroyStation'])->middleware('can:fuel.manage');
         Route::post('fuel-stations/{id}/top-up', [FuelController::class, 'topUp'])->middleware('can:fuel.manage');
         Route::get('fuel-history', [FuelController::class, 'history'])->middleware('can:fuel.view');
+        Route::get('fuel-usage', [FuelController::class, 'usage'])->middleware('can:fuel.view');
         Route::get('fuel-stations/{id}/entries', [FuelController::class, 'entries'])->middleware('can:fuel.view');
         Route::get('fuel-vouchers', [FuelController::class, 'vouchers'])->middleware('can:fuel.view');
         Route::post('fuel-vouchers', [FuelController::class, 'issue'])->middleware('can:fuel.manage');

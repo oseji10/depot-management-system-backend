@@ -136,6 +136,45 @@ class FuelController extends Controller
         ]);
     }
 
+    /**
+     * Fuel usage at a glance: litres and money used per month (last 6 months), and this month's biggest users by person
+     * and by vehicle. "Used" is vouchers issued less vouchers voided.
+     */
+    public function usage(): JsonResponse
+    {
+        $from = now()->startOfMonth()->subMonths(5)->toDateString();
+        $perDay = \App\Modules\Fleet\Models\FuelStationEntry::query()->whereIn('type', ['redeemed', 'reversal'])->where('entry_date', '>=', $from)
+            ->groupBy('entry_date')->selectRaw('entry_date, SUM(amount) AS amount, SUM(COALESCE(litres, 0)) AS litres')->get();
+        $byMonth = $perDay->groupBy(fn ($r) => substr((string) ($r->entry_date instanceof \DateTimeInterface ? $r->entry_date->format('Y-m-d') : $r->entry_date), 0, 7));
+        $months = collect(range(5, 0))->map(function ($ago) use ($byMonth) {
+            $m = now()->startOfMonth()->subMonths($ago)->format('Y-m');
+            $rows = $byMonth[$m] ?? collect();
+
+            return ['month' => $m, 'amount' => (int) -$rows->sum('amount'), 'litres' => round(-(float) $rows->sum('litres'), 2)];
+        })->values();
+
+        $start = now()->startOfMonth();
+        $live = fn () => FuelVoucher::query()->where('fuel_vouchers.status', '!=', 'cancelled')->where('fuel_vouchers.created_at', '>=', $start);
+        $people = $live()->leftJoin('users', 'users.id', '=', 'fuel_vouchers.driver_id')
+            ->selectRaw('COALESCE(users.name, fuel_vouchers.recipient_name) AS name, SUM(fuel_vouchers.litres) AS litres, SUM(COALESCE(fuel_vouchers.amount_used, fuel_vouchers.amount)) AS amount, COUNT(*) AS vouchers')
+            ->groupByRaw('COALESCE(users.name, fuel_vouchers.recipient_name)')->orderByDesc('amount')->limit(5)->get()
+            ->map(fn ($r) => ['name' => $r->name ?? 'Unknown', 'litres' => round((float) $r->litres, 2), 'amount' => (int) $r->amount, 'vouchers' => (int) $r->vouchers]);
+        $vehicles = $live()->whereNotNull('fuel_vouchers.vehicle')
+            ->selectRaw('fuel_vouchers.vehicle AS name, SUM(fuel_vouchers.litres) AS litres, SUM(COALESCE(fuel_vouchers.amount_used, fuel_vouchers.amount)) AS amount, COUNT(*) AS vouchers')
+            ->groupBy('fuel_vouchers.vehicle')->orderByDesc('amount')->limit(5)->get()
+            ->map(fn ($r) => ['name' => $r->name, 'litres' => round((float) $r->litres, 2), 'amount' => (int) $r->amount, 'vouchers' => (int) $r->vouchers]);
+
+        $thisMonth = $months->last();
+        $lastMonth = $months->get(4);
+
+        return response()->json([
+            'months' => $months,
+            'this_month' => $thisMonth + ['vouchers' => (int) $live()->count(), 'average_price' => $thisMonth['litres'] > 0 ? (int) round($thisMonth['amount'] / $thisMonth['litres']) : null],
+            'last_month' => $lastMonth,
+            'top_people' => $people, 'top_vehicles' => $vehicles,
+        ]);
+    }
+
     // ---- vouchers ----
 
     public function vouchers(Request $request): JsonResponse
@@ -159,15 +198,26 @@ class FuelController extends Controller
         $vehicles = \App\Modules\Fleet\Models\Vehicle::query()->whereNotNull('default_driver_id')->where('status', '!=', 'retired')
             ->orderBy('reg_no')->get(['id', 'reg_no', 'default_driver_id'])->groupBy('default_driver_id');
 
-        $people = User::query()->visibleToActor()->where('users.is_active', true)->orderBy('users.name')->get(['users.id', 'users.name', 'users.phone'])
+        $people = $this->recipients()->where('users.is_active', true)->orderBy('users.name')->get(['users.id', 'users.name', 'users.phone', 'users.is_super_admin'])
             ->map(fn (User $u) => [
-                'id' => $u->id, 'name' => $u->name, 'phone' => $u->phone,
+                'id' => $u->id, 'name' => $u->name.($u->is_super_admin ? ' (super admin)' : ''), 'phone' => $u->phone,
                 // Only someone who really holds the Van Salesman role counts (vanOf checks that).
                 'is_van_salesman' => isset($vans[$u->id]) && \App\Modules\Organization\Models\Warehouse::vanOf($u->id) !== null,
                 'vehicle_id' => ($vehicles[$u->id] ?? collect())->first()?->id,
             ]);
 
         return response()->json(['data' => $people->values()]);
+    }
+
+    /**
+     * Everyone a voucher can go to: every user of this business, whatever their branch (owners and admins included, even
+     * for someone working in one branch), and the platform's super admins.
+     */
+    private function recipients(): \Illuminate\Database\Eloquent\Builder
+    {
+        $storeId = $this->access->requireStoreId();
+
+        return User::query()->where(fn ($q) => $q->where('users.store_id', $storeId)->orWhere('users.is_super_admin', true));
     }
 
     public function issue(Request $request): JsonResponse
@@ -189,7 +239,7 @@ class FuelController extends Controller
         ], ['recipient_name.required_if' => 'Enter the name of the person getting the voucher.', 'driver_id.required_unless' => 'Choose who gets the voucher.']);
 
         $type = $data['recipient_type'] ?? 'user';
-        $driver = $type === 'other' ? null : User::query()->visibleToActor()->findOrFail($data['driver_id']);
+        $driver = $type === 'other' ? null : $this->recipients()->findOrFail($data['driver_id']);
         if ($type === 'van_salesman') {
             abort_unless(\App\Modules\Organization\Models\Warehouse::vanOf($driver->id), 422, "{$driver->name} is not a van salesman. Choose Other users instead.");
         }

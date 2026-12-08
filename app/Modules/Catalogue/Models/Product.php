@@ -23,7 +23,7 @@ class Product extends Model
 
     protected $hidden = ['image_path'];
 
-    protected $appends = ['image_url'];
+    protected $appends = ['image_url', 'kind'];
 
     /** Relative API path of the picture (the version changes when the product is saved, so browsers refetch). */
     /** Bottles in a physical crate: the figure set on the product, else the largest pack it is sold in. */
@@ -61,6 +61,16 @@ class Product extends Model
         }
 
         return $unit->is_base ? (bool) ($this->sells_single ?? true) : (bool) ($this->sells_variations ?? true);
+    }
+
+    /** regular | variation | group: the one way this product is sold. */
+    public function getKindAttribute(): string
+    {
+        if ($this->is_bundle || (($this->sells_group ?? false) && ! ($this->sells_variations ?? false))) {
+            return 'group';
+        }
+
+        return ($this->sells_variations ?? false) ? 'variation' : 'regular';
     }
 
     public function variationType(): BelongsTo

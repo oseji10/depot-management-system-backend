@@ -291,15 +291,23 @@ class ProductImporter
                     }
 
                     $packaging = $this->packagingFor($row, $name);
-                    $modes = self::soldAsFrom(Cell::text($row, 'Sold as', 60)) ?? $this->soldAs;
+                    // A product is ONE of Regular, Variation or Group. The row's Sold as wins; filled-in Variation or Group
+                    // columns say which when it is empty; otherwise the choice on the upload screen.
+                    $said = self::soldAsFrom(Cell::text($row, 'Sold as', 60));
+                    if ($said !== null && count($said) > 1) {
+                        throw new \RuntimeException('Sold as must be one of Regular, Variation or Group, not several.');
+                    }
                     $subs = self::subsFrom(Cell::text($row, 'Sub-variations', 300));
-                    if (Cell::text($row, 'Variation type', 120) !== null || $subs !== []) {
-                        $modes[] = 'variations';
-                    }
-                    if (Cell::text($row, 'Group items', 500) !== null) {
-                        $modes[] = 'group';
-                    }
-                    $modes = array_values(array_unique($modes ?: ['single']));
+                    $kind = $said[0] ?? match (true) {
+                        Cell::text($row, 'Group items', 500) !== null => 'group',
+                        Cell::text($row, 'Variation type', 120) !== null || $subs !== [] => 'variations',
+                        default => $this->soldAs[0] ?? 'single',
+                    };
+                    $modes = match ($kind) {
+                        'variations' => ['single', 'variations'],
+                        'group' => ['group'],
+                        default => ['single'],
+                    };
 
                     $type = in_array('variations', $modes, true) ? $this->variationTypeFor($row, $subs) : null;
                     $plan = $type || $subs !== [] ? $this->variationPlan($type, $subs) : null;

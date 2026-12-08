@@ -50,6 +50,7 @@ class ProformaTest extends TestCase
         [$this->store, $this->owner] = app(StoreProvisioner::class)->provision([
             'name' => 'Alpha Depot', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123',
         ]);
+        $this->owner->refresh();
 
         $this->w1 = Warehouse::withoutGlobalScopes()->where('store_id', $this->store->id)->firstOrFail();
         $unit = fn ($abbr) => Unit::withoutGlobalScopes()->where('store_id', $this->store->id)->where('abbreviation', $abbr)->firstOrFail()->id;

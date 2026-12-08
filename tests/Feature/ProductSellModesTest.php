@@ -162,15 +162,19 @@ class ProductSellModesTest extends TestCase
     public function test_bulk_upload_creates_variation_types_packaging_and_groups(): void
     {
         $r = $this->postJson('/api/v1/imports/products', ['sold_as' => ['single'], 'rows' => [
-            ['_row' => 2, 'Product ID' => 'FANTA50', 'Name' => 'Fanta 50cl', 'Packaging type' => 'RGB', 'Sold as' => 'Regular, Variation', 'Variation type' => 'Coke-Fanta-Sprite', 'Sub-variations' => 'Small:1, Large:12'],
-            ['_row' => 3, 'Product ID' => 'COKE50', 'Name' => 'Coke 50cl', 'Packaging type' => 'Glass jar', 'Sold as' => 'Regular, Variation, Group', 'Variation type' => 'Coke-Fanta-Sprite', 'Group name' => 'Party pack', 'Group items' => 'COKE50 x 6; FANTA50 x 6'],
+            ['_row' => 2, 'Product ID' => 'FANTA50', 'Name' => 'Fanta 50cl', 'Packaging type' => 'RGB', 'Sold as' => 'Variation', 'Variation type' => 'Coke-Fanta-Sprite', 'Sub-variations' => 'Small:1, Large:12'],
+            ['_row' => 3, 'Product ID' => 'COKE50', 'Name' => 'Coke 50cl', 'Packaging type' => 'Glass jar', 'Sold as' => 'Group', 'Group name' => 'Party pack', 'Group items' => 'COKE50 x 6; FANTA50 x 6'],
+            ['_row' => 5, 'Name' => 'Two kinds', 'Sold as' => 'Regular, Group'],
             ['_row' => 4, 'Name' => 'Broken', 'Variation type' => 'Nope'],
         ]])->assertOk()->json();
 
         $coke = Product::with('units.unit')->where('sku', 'COKE50')->firstOrFail();
-        $this->assertTrue($coke->sells_group && $coke->sells_variations && $coke->sells_single);
-        $this->assertSame(['Small', 'Large', 'Party pack'], $coke->units->sortBy('id')->map(fn ($u) => $u->unit->name)->values()->all());
-        $this->assertSame(12, (int) $coke->units->first(fn ($u) => $u->unit->name === 'Large')->factor);
+        $this->assertSame('group', $coke->kind);
+        $this->assertSame(['Bottle', 'Party pack'], $coke->units->sortBy('id')->map(fn ($u) => $u->unit->name)->values()->all());
+        $fanta = Product::with('units.unit')->where('sku', 'FANTA50')->firstOrFail();
+        $this->assertSame('variation', $fanta->kind);
+        $this->assertSame(12, (int) $fanta->units->first(fn ($u) => $u->unit->name === 'Large')->factor);
+        $this->assertNull(Product::where('name', 'Two kinds')->first(), 'only one kind per product');
         $this->assertSame('glass-jar', $coke->packaging);
         $this->assertSame(2, \Illuminate\Support\Facades\DB::table('product_bundle_items')->where('bundle_id', $coke->id)->count());
         $this->assertNotEmpty(json_encode($r));
