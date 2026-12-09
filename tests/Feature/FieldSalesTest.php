@@ -220,6 +220,12 @@ class FieldSalesTest extends TestCase
             ->assertJsonPath('totals.sold', 12)->assertJsonPath('totals.with_rep', 36)
             ->assertJsonPath('money.orders', 1)->assertJsonPath('money.sales', 720_000)->assertJsonPath('money.cash_expected', 720_000)
             ->assertJsonPath('sales.0.number', $sale['number']);
+
+        // and every outing this van salesman has made, with what they sold on them
+        $this->getJson("/api/v1/trips?rep_id={$rep->id}")->assertOk()
+            ->assertJsonPath('total', 1)->assertJsonPath('data.0.id', $tripId)->assertJsonPath('data.0.sales_total', 720_000)
+            ->assertJsonPath('summary.trips', 1)->assertJsonPath('summary.open', 1)->assertJsonPath('summary.sales_total', 720_000)->assertJsonPath('summary.orders', 1);
+        $this->assertArrayNotHasKey('summary', $this->getJson('/api/v1/trips')->json());
     }
 
     public function test_selling_is_blocked_without_a_load_or_from_the_wrong_place(): void

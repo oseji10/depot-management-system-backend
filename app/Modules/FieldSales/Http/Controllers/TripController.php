@@ -42,7 +42,22 @@ class TripController extends Controller
             return $t;
         });
 
-        return response()->json($page);
+        $out = $page->toArray();
+        // For one van salesman: every outing they have made, all time, and what they sold on them.
+        if ($rep = $request->query('rep_id')) {
+            $tripIds = Trip::query()->where('rep_id', $rep)->select('id');
+            $all = Sale::withoutGlobalScopes()->where('status', 'completed')->whereIn('trip_id', $tripIds)->selectRaw('SUM(total) AS total, COUNT(*) AS orders')->first();
+            $out['summary'] = [
+                'trips' => Trip::query()->where('rep_id', $rep)->count(),
+                'open' => Trip::query()->where('rep_id', $rep)->where('status', 'open')->count(),
+                'sales_total' => (int) ($all->total ?? 0),
+                'orders' => (int) ($all->orders ?? 0),
+                'first_at' => Trip::query()->where('rep_id', $rep)->min('opened_at'),
+                'last_at' => Trip::query()->where('rep_id', $rep)->max('opened_at'),
+            ];
+        }
+
+        return response()->json($out);
     }
 
     public function show(int $id): JsonResponse
