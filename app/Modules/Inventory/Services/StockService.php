@@ -71,8 +71,8 @@ class StockService
 
             if ($new < 0 && ! ($meta['allow_negative'] ?? false)) {
                 abort(422, sprintf(
-                    'Not enough %s stock for %s in %s: %d available, %d needed.',
-                    $status, $product->name, $warehouse->name, $balance->quantity, -$quantity,
+                    'Not enough %s stock for %s in %s: %s available, %s needed.',
+                    $status, $product->name, $warehouse->name, \App\Support\Qty::text($product, (int) $balance->quantity), \App\Support\Qty::text($product, -$quantity),
                 ));
             }
 

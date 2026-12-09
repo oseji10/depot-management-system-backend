@@ -82,10 +82,11 @@ class VariationTypeController extends Controller
         $changed = 0;
 
         DB::transaction(function () use ($type, &$changed) {
-            foreach ($type->products()->with('units')->get() as $product) {
+            foreach ($type->products()->with('units.unit')->get() as $product) {
                 $base = $product->units->firstWhere('is_base', true);
                 $packs = $product->units->where('is_active', true)->where('is_base', false)->where('is_group', false);
-                if ($product->sells_single || $packs->isEmpty()) {
+                // Pieces are never what a product is sold in: then it keeps its biggest variation instead.
+                if (($product->sells_single && ! \App\Support\Qty::isPiece($base?->unit?->name)) || $packs->isEmpty()) {
                     // Sold as its single item from now on; the variations are switched off.
                     $packs->each(fn ($u) => $u->update(['is_active' => false]));
                     $product->update(['variation_type_id' => null, 'sells_single' => true, 'sells_variations' => false]);

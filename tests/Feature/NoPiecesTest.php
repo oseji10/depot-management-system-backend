@@ -50,4 +50,44 @@ class NoPiecesTest extends TestCase
         $this->assertSame('Pcs', $r['base_unit']);
         $this->assertSame('Large', $r['packs'][0]['name']);
     }
+
+    public function test_a_regular_product_counted_in_pieces_is_sold_in_its_pack_and_messages_never_say_pieces(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$store, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        $owner->refresh();
+        Sanctum::actingAs($owner);
+        $cat = ProductCategory::withoutGlobalScopes()->where('store_id', $store->id)->value('id');
+        $w = Warehouse::withoutGlobalScopes()->where('store_id', $store->id)->firstOrFail();
+
+        // Like 5Alive Berry Burst: Regular, counted in Pcs, a Big of 24 switched off, priced on the Pcs.
+        $id = $this->postJson('/api/v1/products', ['name' => 'Berry Burst', 'sku' => 'BB', 'packaging' => 'pet', 'category_id' => $cat, 'kind' => 'variation',
+            'base_unit_name' => 'Pcs', 'base_quantity' => 1, 'units' => [['name' => 'Big', 'factor' => 24, 'quantity' => 24]]])->assertCreated()->json('id');
+        $this->putJson("/api/v1/products/{$id}", ['name' => 'Berry Burst', 'sku' => 'BB', 'packaging' => 'pet', 'category_id' => $cat, 'kind' => 'regular',
+            'base_unit_name' => 'Pcs', 'prices' => [['name' => 'Pcs', 'price' => 5150]]])->assertOk();
+        DB::table('product_units')->where('product_id', $id)->where('is_base', false)->update(['is_active' => false]);
+        DB::table('products')->where('id', $id)->update(['sells_single' => true, 'sells_variations' => false]);
+        app(StockService::class)->move($w, $id, 'saleable', 480, 'opening', ['note' => 't']);
+
+        (include database_path('migrations/2026_12_09_100001_no_selling_in_pieces.php'))->up();
+
+        $p = \App\Modules\Catalogue\Models\Product::with('units.unit')->findOrFail($id);
+        $big = $p->units->first(fn ($u) => $u->unit->name === 'Big');
+        $this->assertTrue((bool) $big->is_active);
+        $this->assertFalse((bool) $p->sells_single);
+        $this->assertSame('variation', $p->kind);
+        $this->assertEquals(5150, DB::table('product_prices')->where('product_unit_id', $big->id)->value('price'));
+        $this->assertSame(480, (int) DB::table('stock_balances')->where('product_id', $id)->sum('quantity'));
+
+        // Quantities are written in the pack, never in pieces.
+        $this->assertSame('20 Bigs', \App\Support\Qty::text($p, 480));
+        $this->assertSame('0.5 Bigs', \App\Support\Qty::text($p, 12));
+        try {
+            app(StockService::class)->move($w, $id, 'saleable', -504, 'adjustment', ['note' => 't']);
+            $this->fail('Expected not enough stock');
+        } catch (\Symfony\Component\HttpKernel\Exception\HttpException $e) {
+            $this->assertStringContainsString('20 Bigs available, 21 Bigs needed', $e->getMessage());
+            $this->assertStringNotContainsStringIgnoringCase('pcs', $e->getMessage());
+        }
+    }
 }
