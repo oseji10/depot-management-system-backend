@@ -17,6 +17,10 @@ class CustomerImporter
 
     private array $groups = [];
 
+    /** The customer findOrCreate matched instead of creating one, and how: 'id' or 'phone'. */
+    private ?Customer $lastFound = null;
+    private ?string $lastMatch = null;
+
     public function __construct(private int $storeId)
     {
     }
@@ -59,7 +63,10 @@ class CustomerImporter
         $phone = self::phone($rawPhone);
         $ref = $externalId ? self::REF.$externalId : null;
 
-        $found = ($ref ? Customer::where('client_ref', $ref)->first() : null) ?? ($phone ? Customer::where('phone', $phone)->first() : null);
+        $byRef = $ref ? Customer::where('client_ref', $ref)->first() : null;
+        $found = $byRef ?? ($phone ? Customer::where('phone', $phone)->first() : null);
+        $this->lastFound = $found;
+        $this->lastMatch = $found ? ($byRef ? 'id' : 'phone') : null;
 
         if ($found) {
             if ($ref && ! $found->client_ref) {
@@ -93,6 +100,22 @@ class CustomerImporter
         $name = Cell::text($row, 'Name', 150) ?? Cell::text($row, 'Business Name', 150) ?? trim((Cell::text($row, 'First Name') ?? '').' '.(Cell::text($row, 'Last Name') ?? '')) ?: null;
         $phone = Cell::text($row, 'Phone', 40);
 
+        // Placeholders the old system keeps for removed customers.
+        if ($name !== null && mb_strtolower(trim($name)) === 'deleted customer') {
+            $report->add('skipped_deleted');
+
+            return;
+        }
+
+        // A number that is not a Nigerian phone number is left off; the customer is still added.
+        if ($phone !== null && ! self::isWalkIn($name, $phone)) {
+            $local = self::phone($phone);
+            if ($local === null || ! preg_match('/^0[789][01]\d{8}$/', $local)) {
+                $report->skip($line, "Phone number {$phone} is not a valid Nigerian number. The customer was added without a phone number.", 'phone_dropped');
+                $phone = null;
+            }
+        }
+
         if ($name === null && $phone === null) {
             $report->problem($line, 'No name or phone number.');
 
@@ -112,8 +135,13 @@ class CustomerImporter
             'business_name' => Cell::text($row, 'Business Name', 150) ?? Cell::text($row, 'Company', 150),
             'email' => filter_var(Cell::text($row, 'Email', 150), FILTER_VALIDATE_EMAIL) ?: null,
             'address' => $address !== '' ? mb_substr($address, 0, 255) : null,
-            'created_at' => Cell::dateTime($row, 'Created'),
+            'created_at' => Cell::dateTime($row, 'Created') ?? Cell::dateTime($row, 'Date Added'),
         ], $report);
+
+        if ($this->lastFound) {
+            $why = $this->lastMatch === 'id' ? 'it was uploaded before (same Customer ID)' : 'a customer with the same phone number ('.$this->lastFound->phone.') is already here';
+            $report->skip($line, "Duplicate, skipped: {$this->lastFound->name} — {$why}.", 'duplicates');
+        }
 
         if ($groupName = Cell::text($row, 'Group / Route', 100)) {
             $groupId = $this->groups[$groupName] ??= $this->group($groupName);
