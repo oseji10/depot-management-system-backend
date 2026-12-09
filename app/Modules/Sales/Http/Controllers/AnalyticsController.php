@@ -112,7 +112,7 @@ class AnalyticsController extends Controller
                 'returns' => (int) $returns->sum('total'),
                 'return_count' => $returns->count(),
                 'customers' => $buyerCount,
-                'units' => (int) $lines->sum(fn ($l) => $l->quantity * $l->factor),
+                'units' => (int) $lines->sum('quantity'), // as sold (2 Larges = 2), never pieces
                 'avg_spend' => $buyerCount ? intdiv((int) $named->sum('total'), $buyerCount) : 0,
                 'new_customers' => $newCustomers->count(),
             ],
@@ -145,7 +145,7 @@ class AnalyticsController extends Controller
         }
         foreach ($p['lines'] as $l) {
             $k = $saleBucket[$l->sale_id] ?? null;
-            if ($k !== null && isset($keys[$k])) { $keys[$k]['units'] += $l->quantity * $l->factor; }
+            if ($k !== null && isset($keys[$k])) { $keys[$k]['units'] += $l->quantity; }
         }
         foreach ($p['new_customers'] as $c) {
             $k = $this->bucket($c->created_at, $granularity);
@@ -214,7 +214,7 @@ class AnalyticsController extends Controller
 
         return $lines->groupBy('product_id')->map(fn ($g, $id) => [
             'id' => (int) $id, 'name' => $names[$id] ?? 'Product',
-            'units' => (int) $g->sum(fn ($l) => $l->quantity * $l->factor),
+            'units' => (int) $g->sum('quantity'),
             'revenue' => (int) $g->sum('line_total'), 'cost' => (int) $g->sum('cost_total'),
             'profit' => (int) $g->sum('line_total') - (int) $g->sum('cost_total'),
         ])->sortByDesc('revenue')->values()->take(25)->all();
@@ -255,7 +255,7 @@ class AnalyticsController extends Controller
 
         $lines = SaleLine::query()->whereIn('sale_id', $sales->pluck('id'))->get(['sale_id', 'quantity', 'factor']);
 
-        return ['items_per_sale' => round($lines->count() / $sales->count(), 1), 'units_per_sale' => round($lines->sum(fn ($l) => $l->quantity * $l->factor) / $sales->count(), 1)];
+        return ['items_per_sale' => round($lines->count() / $sales->count(), 1), 'units_per_sale' => round($lines->sum('quantity') / $sales->count(), 1)];
     }
 
     /** Money still owed to the depot on completed sales, whatever the date range. */
@@ -309,7 +309,7 @@ class AnalyticsController extends Controller
             if ($qty > 0 && ($cost[$pid] ?? 0) > 0) { $value += $qty * $cost[$pid]; $valued++; }
         }
 
-        $soldUnits = $cur['lines']->groupBy('product_id')->map(fn ($g) => (int) $g->sum(fn ($l) => $l->quantity * $l->factor));
+        $soldUnits = $cur['lines']->groupBy('product_id')->map(fn ($g) => (int) $g->sum('quantity'));
         $catNames = ProductCategory::pluck('name', 'id');
         $byCat = $products->groupBy('category_id')->map(fn ($g, $cid) => [
             'name' => $catNames[$cid] ?? 'Uncategorised',
@@ -323,6 +323,7 @@ class AnalyticsController extends Controller
         return [
             'total_products' => $products->count(),
             'stock_units' => (int) $stock->sum(),
+            'in_stock' => $stock->filter(fn ($q) => $q > 0)->count(),
             'stock_value' => (int) round($value),
             'stock_value_products' => $valued,
             'out_of_stock' => $out->count(),
@@ -340,7 +341,7 @@ class AnalyticsController extends Controller
         $sales = $cur['sales'];
         $names = Product::whereIn('id', $cur['lines']->pluck('product_id')->unique())->pluck('name', 'id');
         $perProduct = $cur['lines']->groupBy('product_id')->map(function ($g, $id) use ($names) {
-            return ['id' => (int) $id, 'name' => $names[$id] ?? 'Product', 'discount' => (int) $g->sum(fn ($l) => max(0, $l->list_price - $l->unit_price) * $l->quantity), 'units' => (int) $g->sum(fn ($l) => $l->quantity * $l->factor)];
+            return ['id' => (int) $id, 'name' => $names[$id] ?? 'Product', 'discount' => (int) $g->sum(fn ($l) => max(0, $l->list_price - $l->unit_price) * $l->quantity), 'units' => (int) $g->sum('quantity')];
         })->filter(fn ($r) => $r['discount'] > 0)->sortByDesc('discount')->values()->take(10)->all();
 
         $withDiscount = $sales->where('discount_total', '>', 0);

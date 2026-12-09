@@ -36,6 +36,18 @@ class RepController extends Controller
         $open = Trip::where('status', 'open')->whereIn('rep_id', $users->keys())->get()->keyBy('rep_id');
         $onVan = StockBalance::whereIn('warehouse_id', $vans->pluck('id'))->where('status', 'saleable')
             ->groupBy('warehouse_id')->selectRaw('warehouse_id, SUM(quantity) AS units')->pluck('units', 'warehouse_id');
+        // What is on each van, product by product, with the ways each is sold, so it reads "20 Larges", never as pieces.
+        $vanLines = StockBalance::whereIn('warehouse_id', $vans->pluck('id'))->where('status', 'saleable')->where('quantity', '>', 0)
+            ->groupBy('warehouse_id', 'product_id')->selectRaw('warehouse_id, product_id, SUM(quantity) AS qty')->get();
+        $vanUnits = \App\Modules\Catalogue\Models\ProductUnit::with('unit:id,name')->whereIn('product_id', $vanLines->pluck('product_id')->unique())
+            ->where('is_active', true)->where('is_group', false)->get()->groupBy('product_id');
+        $vanNames = \App\Modules\Catalogue\Models\Product::whereIn('id', $vanLines->pluck('product_id')->unique())->pluck('name', 'id');
+        $vanStock = $vanLines->groupBy('warehouse_id')->map(fn ($rows) => $rows->map(function ($r) use ($vanUnits, $vanNames) {
+            $units = $vanUnits[$r->product_id] ?? collect();
+
+            return ['product' => $vanNames[$r->product_id] ?? '', 'quantity' => (int) $r->qty, 'base_unit' => $units->firstWhere('is_base', true)?->unit?->name,
+                'packs' => $units->where('is_base', false)->sortByDesc('factor')->map(fn ($u) => ['name' => $u->unit?->name, 'factor' => $u->factor])->values()];
+        })->sortBy('product')->values());
         $routes = \Illuminate\Support\Facades\DB::table('rep_routes')->join('customer_groups', 'customer_groups.id', '=', 'rep_routes.customer_group_id')
             ->whereIn('rep_routes.user_id', $users->keys())->orderBy('customer_groups.name')->get(['rep_routes.user_id', 'customer_groups.id', 'customer_groups.name'])->groupBy('user_id');
         $today = Sale::where('status', 'completed')->whereIn('created_by', $users->keys())->where('sold_at', '>=', now()->startOfDay())
@@ -45,7 +57,7 @@ class RepController extends Controller
         $used = collect(['sales' => 'created_by', 'trips' => 'rep_id', 'trip_loads' => 'user_id', 'expenses' => 'created_by'])
             ->flatMap(fn ($col, $table) => \Illuminate\Support\Facades\DB::table($table)->whereIn($col, $users->keys())->distinct()->pluck($col))->flip();
 
-        $rows = $vans->filter(fn ($v) => $users->has($v->assigned_user_id))->map(function (Warehouse $v) use ($users, $staff, $open, $onVan, $today, $routes, $kept, $used) {
+        $rows = $vans->filter(fn ($v) => $users->has($v->assigned_user_id))->map(function (Warehouse $v) use ($users, $staff, $open, $onVan, $vanStock, $today, $routes, $kept, $used) {
             $u = $users[$v->assigned_user_id];
             $trip = $open[$u->id] ?? null;
 
@@ -58,6 +70,7 @@ class RepController extends Controller
                 'open_trip' => $trip ? ['id' => $trip->id, 'number' => $trip->number, 'opened_at' => $trip->opened_at, 'device_pending' => (int) $trip->device_pending, 'device_seen_at' => $trip->device_seen_at] : null,
                 'routes' => ($routes[$u->id] ?? collect())->map(fn ($r) => ['id' => $r->id, 'name' => $r->name])->values(),
                 'units_on_van' => (int) ($onVan[$v->id] ?? 0),
+                'van_stock' => $vanStock[$v->id] ?? [],
                 'sold_today' => (int) ($today[$u->id]->total ?? 0), 'orders_today' => (int) ($today[$u->id]->orders ?? 0),
             ];
         })->sortBy('name')->values();

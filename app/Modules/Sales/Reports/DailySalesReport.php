@@ -76,7 +76,7 @@ class DailySalesReport
                 COALESCE(SUM(balance_due),0) AS credit, COALESCE({$deposits},0) AS deposits, COUNT(DISTINCT customer_id) AS customers")->first();
 
         $items = (int) DB::table('sale_lines')->joinSub($this->sales($storeId, $from, $to)->select('sales.id'), 's', 's.id', '=', 'sale_lines.sale_id')
-            ->sum(DB::raw('sale_lines.quantity * sale_lines.factor'));
+            ->sum('sale_lines.quantity'); // as sold, never pieces
 
         $collected = (int) DB::table('sale_payments')->where('store_id', $storeId)->whereNull('voided_at')
             ->where('paid_at', '>=', $from)->where('paid_at', '<', $to)->sum('amount');

@@ -619,8 +619,9 @@ class ProductController extends Controller
             }
         }
 
+        // Counted the way they were sold (2 Larges = 2), never in pieces.
         $sold = (int) \App\Modules\Sales\Models\Sale::query()->where('sales.status', 'completed')->join('sale_lines', 'sale_lines.sale_id', '=', 'sales.id')
-            ->sum(DB::raw('sale_lines.quantity * sale_lines.factor'));
+            ->sum('sale_lines.quantity');
         $out = $products->filter(fn ($p) => ! $p->is_bundle && (int) ($stock[$p->id] ?? 0) <= 0)->count();
 
         return response()->json(['retail_value' => $retail, 'inventory_value' => $inventory, 'units_sold' => $sold, 'out_of_stock' => $out, 'products' => $products->count()]);

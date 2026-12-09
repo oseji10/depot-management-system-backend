@@ -71,14 +71,38 @@ class VariationTypeController extends Controller
     }
 
     /** Deleting is refused while products use the type; their variations stay either way (switch the type off instead). */
+    /**
+     * Deleting a type its products still use turns those products into Regular products: they keep their stock and
+     * history, and are sold one way only. That is their single item, or, when the single item is only the hidden unit
+     * stock is counted in (e.g. pieces), their biggest variation, so nothing is ever sold in pieces.
+     */
     public function destroy(int $id): JsonResponse
     {
-        $type = VariationType::withCount('products')->findOrFail($id);
-        abort_if($type->products_count > 0, 422, "{$type->products_count} product(s) use {$type->name}. Choose another type on them first, or switch this one off.");
+        $type = VariationType::findOrFail($id);
+        $changed = 0;
 
-        $type->delete();
+        DB::transaction(function () use ($type, &$changed) {
+            foreach ($type->products()->with('units')->get() as $product) {
+                $base = $product->units->firstWhere('is_base', true);
+                $packs = $product->units->where('is_active', true)->where('is_base', false)->where('is_group', false);
+                if ($product->sells_single || $packs->isEmpty()) {
+                    // Sold as its single item from now on; the variations are switched off.
+                    $packs->each(fn ($u) => $u->update(['is_active' => false]));
+                    $product->update(['variation_type_id' => null, 'sells_single' => true, 'sells_variations' => false]);
+                } else {
+                    // The single item is a counting unit nobody buys: keep only the biggest variation.
+                    $keep = $packs->sortByDesc('factor')->first();
+                    $packs->where('id', '!=', $keep->id)->each(fn ($u) => $u->update(['is_active' => false]));
+                    $product->update(['variation_type_id' => null, 'sells_single' => false, 'sells_variations' => true]);
+                }
+                $base?->is_active || $base?->update(['is_active' => true]);
+                $changed++;
+            }
+            $type->items()->delete();
+            $type->delete();
+        });
 
-        return response()->json(null, 204);
+        return response()->json(['deleted' => true, 'products_changed' => $changed]);
     }
 
     /** @param  array<int, array{name: string, value?: ?string, quantity?: ?int}>  $items */

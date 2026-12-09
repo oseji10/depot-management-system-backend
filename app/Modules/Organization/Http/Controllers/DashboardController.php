@@ -60,7 +60,7 @@ class DashboardController extends Controller
             ->when(app(\App\Support\Tenancy\AccessScope::class)->branchId(), fn ($q, $b) => $q->where('sales.branch_id', $b))
             ->when(app(\App\Support\Tenancy\AccessScope::class)->storeId(), fn ($q, $st) => $q->where('sales.store_id', $st))
             ->groupBy('sale_lines.product_id', 'products.name')
-            ->selectRaw('sale_lines.product_id, products.name, SUM(sale_lines.quantity * sale_lines.factor) AS units, SUM(sale_lines.line_total) AS revenue')
+            ->selectRaw('sale_lines.product_id, products.name, SUM(sale_lines.quantity) AS units, SUM(sale_lines.line_total) AS revenue')
             ->orderByDesc('revenue')->limit(5)->get()
             ->map(fn ($r) => ['product_id' => $r->product_id, 'name' => $r->name, 'units' => (int) $r->units, 'revenue' => (int) $r->revenue]);
 

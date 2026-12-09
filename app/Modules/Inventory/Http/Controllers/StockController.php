@@ -90,8 +90,11 @@ class StockController extends Controller
             ->keyBy(fn ($r) => "{$r->warehouse_id}:{$r->product_id}");
 
         $packs = $this->largestPacks($levels->pluck('product_id')->unique()->all());
+        // So quantities read "20 Larges", never pieces.
+        $allPacks = $this->allPacks($levels->pluck('product_id')->unique()->all());
+        $bases = ProductUnit::with('unit:id,name')->whereIn('product_id', $levels->pluck('product_id')->unique())->where('is_base', true)->get()->mapWithKeys(fn ($u) => [$u->product_id => $u->unit?->name]);
 
-        $rows = $levels->map(function ($l) use ($stock, $sold, $packs, $cover) {
+        $rows = $levels->map(function ($l) use ($stock, $sold, $packs, $allPacks, $bases, $cover) {
             $key = "{$l->warehouse_id}:{$l->product_id}";
             $onHand = (int) ($stock[$key]->qty ?? 0);
             $daily = round(((float) ($sold[$key]->qty ?? 0)) / 30, 2);
@@ -99,7 +102,7 @@ class StockController extends Controller
             $pack = $packs[$l->product_id] ?? null;
 
             return [
-                'product' => $l->product, 'warehouse' => $l->warehouse, 'saleable' => $onHand, 'min_quantity' => $l->min_quantity,
+                'product' => $l->product, 'base_unit' => $bases[$l->product_id] ?? null, 'packs' => $allPacks[$l->product_id] ?? [], 'warehouse' => $l->warehouse, 'saleable' => $onHand, 'min_quantity' => $l->min_quantity,
                 'daily' => $daily, 'days_left' => $daily > 0 ? round($onHand / $daily, 1) : null, 'below_level' => $onHand < $l->min_quantity,
                 'suggested' => $need, 'pack' => $pack, 'suggested_packs' => $pack ? (int) ceil($need / max($pack['factor'], 1)) : null,
             ];

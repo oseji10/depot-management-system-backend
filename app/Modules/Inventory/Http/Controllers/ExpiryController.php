@@ -35,8 +35,10 @@ class ExpiryController extends Controller
             ->when($request->query('warehouse_id'), fn ($q, $v) => $q->where('warehouse_id', $v))
             ->when($request->query('search'), fn ($q, $s) => $q->whereHas('product', fn ($p) => $p->where('name', 'like', "%{$s}%")->orWhere('sku', 'like', "%{$s}%")))
             ->orderBy('expiry_date')->orderBy('id')
-            ->limit(2000)->get()
-            ->map(function (StockBatch $b) use ($today) {
+            ->limit(2000)->get();
+        $ways = $this->ways($rows->pluck('product_id')->unique()->all());
+        $rows = $rows
+            ->map(function (StockBatch $b) use ($today, $ways) {
                 $alert = $b->product->expiry_alert_days ?: self::DEFAULT_ALERT_DAYS;
                 $days = (int) $today->diffInDays($b->expiry_date->startOfDay(), false);
 
@@ -44,7 +46,7 @@ class ExpiryController extends Controller
                     'id' => $b->id, 'batch_no' => $b->batch_no, 'expiry_date' => $b->expiry_date->toDateString(),
                     'quantity' => $b->quantity, 'days_left' => $days,
                     'state' => $days < 0 ? 'expired' : ($days <= $alert ? 'soon' : 'ok'),
-                    'product' => $b->product->only(['id', 'name', 'sku', 'size_label']), 'warehouse' => $b->warehouse->only(['id', 'name']),
+                    'product' => $b->product->only(['id', 'name', 'sku', 'size_label']) + ($ways[$b->product_id] ?? []), 'warehouse' => $b->warehouse->only(['id', 'name']),
                 ];
             });
 
@@ -68,6 +70,26 @@ class ExpiryController extends Controller
         return response()->json(['summary' => $summary, 'data' => $rows->values(), 'untracked' => $untracked]);
     }
 
+    /**
+     * The ways each product is sold, so quantities read "3 Larges + 1 Small", never as pieces: base unit (and whether
+     * it is sold on its own) and the variations, biggest first, with their unit ids.
+     *
+     * @param  array<int, int>  $productIds
+     * @return array<int, array{base_unit: ?string, base_unit_id: ?int, base_sold: bool, packs: array<int, array{name: ?string, factor: int, unit_id: int}>}>
+     */
+    private function ways(array $productIds): array
+    {
+        $single = Product::whereIn('id', $productIds)->pluck('sells_single', 'id');
+
+        return \App\Modules\Catalogue\Models\ProductUnit::with('unit:id,name')->whereIn('product_id', $productIds)->where('is_active', true)->where('is_group', false)
+            ->get()->groupBy('product_id')->map(function ($units, $pid) use ($single) {
+                $base = $units->firstWhere('is_base', true);
+                $packs = $units->where('is_base', false)->sortByDesc('factor')->map(fn ($u) => ['name' => $u->unit?->name, 'factor' => (int) $u->factor, 'unit_id' => $u->unit_id])->values()->all();
+
+                return ['base_unit' => $base?->unit?->name, 'base_unit_id' => $base?->unit_id, 'base_sold' => $packs === [] || (bool) ($single[$pid] ?? true), 'packs' => $packs];
+            })->all();
+    }
+
     /** Saleable stock of tracked products that is not covered by any dated batch (counted before tracking began, say). */
     private function untracked(mixed $warehouseId): array
     {
@@ -88,11 +110,13 @@ class ExpiryController extends Controller
         $products = Product::whereIn('id', $balances->pluck('product_id'))->get(['id', 'name', 'sku'])->keyBy('id');
         $warehouses = Warehouse::whereIn('id', $balances->pluck('warehouse_id'))->get(['id', 'name'])->keyBy('id');
 
-        return $balances->map(function ($b) use ($batched, $products, $warehouses) {
+        $ways = $this->ways($balances->pluck('product_id')->unique()->all());
+
+        return $balances->map(function ($b) use ($batched, $products, $warehouses, $ways) {
             $rest = $b->quantity - (int) ($batched["{$b->warehouse_id}:{$b->product_id}"]->qty ?? 0);
 
             return $rest > 0 ? [
-                'product' => $products[$b->product_id]->only(['id', 'name', 'sku']),
+                'product' => $products[$b->product_id]->only(['id', 'name', 'sku']) + ($ways[$b->product_id] ?? []),
                 'warehouse' => $warehouses[$b->warehouse_id]->only(['id', 'name']), 'quantity' => $rest,
             ] : null;
         })->filter()->values()->all();

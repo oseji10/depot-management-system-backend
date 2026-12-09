@@ -43,7 +43,7 @@ class StockCountController extends Controller
 
     public function show(int $id): JsonResponse
     {
-        $count = StockCount::with([...self::WITH, 'lines.product:id,name,sku,size_label', 'lines.product.units.unit:id,name'])->findOrFail($id);
+        $count = StockCount::with([...self::WITH, 'lines.product:id,name,sku,size_label,sells_single', 'lines.product.units.unit:id,name'])->findOrFail($id);
 
         $current = StockBalance::withoutGlobalScopes()->where('warehouse_id', $count->warehouse_id)->get()
             ->keyBy(fn ($b) => "{$b->product_id}:{$b->status}");

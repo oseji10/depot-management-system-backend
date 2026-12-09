@@ -221,6 +221,10 @@ class FieldSalesTest extends TestCase
             ->assertJsonPath('money.orders', 1)->assertJsonPath('money.sales', 720_000)->assertJsonPath('money.cash_expected', 720_000)
             ->assertJsonPath('sales.0.number', $sale['number']);
 
+        // stock on the van reads in the ways it is sold, never as a count of pieces
+        $this->getJson("/api/v1/trips/{$tripId}")->assertJsonPath('lines.0.packs.0.factor', 12)->assertJsonPath('lines.0.base_sold', true);
+        $this->getJson('/api/v1/reps')->assertJsonPath('0.van_stock.0.quantity', 36)->assertJsonPath('0.van_stock.0.packs.0.factor', 12);
+
         // and every outing this van salesman has made, with what they sold on them
         $this->getJson("/api/v1/trips?rep_id={$rep->id}")->assertOk()
             ->assertJsonPath('total', 1)->assertJsonPath('data.0.id', $tripId)->assertJsonPath('data.0.sales_total', 720_000)

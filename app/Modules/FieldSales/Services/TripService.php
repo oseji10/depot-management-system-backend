@@ -363,7 +363,7 @@ class TripService
             ->selectRaw('sale_lines.product_id, SUM(sale_lines.quantity * sale_lines.factor) as units, SUM(sale_lines.line_total) as revenue')
             ->get()->keyBy('product_id');
 
-        $tripLines = TripLine::with('product:id,name,sku,size_label')->where('trip_id', $trip->id)->get();
+        $tripLines = TripLine::with('product:id,name,sku,size_label,sells_single')->where('trip_id', $trip->id)->get();
 
         // Base unit and biggest pack per product, so quantities can read "3 Crates + 4 Bottles" on screen.
         $packs = ProductUnit::with('unit:id,name')->whereIn('product_id', $tripLines->pluck('product_id'))->where('is_active', true)->get()->groupBy('product_id');
@@ -372,11 +372,15 @@ class TripService
             $units = (int) ($sold[$l->product_id]->units ?? 0);
             $mine = $packs[$l->product_id] ?? collect();
             $base = $mine->firstWhere('is_base', true);
-            $big = $mine->where('is_base', false)->sortByDesc('factor')->first();
+            $all = $mine->where('is_base', false)->where('is_group', false)->sortByDesc('factor')->values();
+            $big = $all->first();
 
             return [
                 'product_id' => $l->product_id, 'name' => $l->product?->name, 'sku' => $l->product?->sku, 'size_label' => $l->product?->size_label,
                 'base_unit' => $base?->unit?->name, 'base_unit_id' => $base?->unit_id, 'pack' => $big ? ['name' => $big->unit?->name, 'factor' => $big->factor] : null,
+                // Every variation, biggest first, so stock reads "3 Larges + 1 Small" and can be counted back in them.
+                'packs' => $all->map(fn ($u) => ['name' => $u->unit?->name, 'factor' => $u->factor, 'unit_id' => $u->unit_id])->all(),
+                'base_sold' => $all->isEmpty() || (bool) ($l->product?->sells_single ?? true),
                 'issued' => $l->issued, 'sold' => $units, 'revenue' => (int) ($sold[$l->product_id]->revenue ?? 0),
                 'returned' => $l->returned, 'damaged' => $l->damaged, 'shortage' => $l->shortage,
                 'with_rep' => max(0, $l->issued - $units - $l->returned - $l->damaged - $l->shortage),

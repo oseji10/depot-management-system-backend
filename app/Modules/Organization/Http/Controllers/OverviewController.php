@@ -77,7 +77,7 @@ class OverviewController extends Controller
             ->when($this->access->branchId(), fn ($q, $b) => $q->where('sales.branch_id', $b));
 
         $top = $lines()->groupBy('sale_lines.product_id', 'products.name')
-            ->selectRaw('products.name, SUM(sale_lines.quantity * sale_lines.factor) AS units, SUM(sale_lines.line_total) AS revenue')
+            ->selectRaw('products.name, SUM(sale_lines.quantity) AS units, SUM(sale_lines.line_total) AS revenue')
             ->orderByDesc('revenue')->limit(10)->get()->map(fn ($r) => ['name' => $r->name, 'units' => (int) $r->units, 'revenue' => (int) $r->revenue]);
 
         $byBranch = DB::table('sales')->join('branches', 'branches.id', '=', 'sales.branch_id')
@@ -122,6 +122,10 @@ class OverviewController extends Controller
             'expired_units' => (int) StockBatch::where('quantity', '>', 0)->where('expiry_date', '<', $today)->sum('quantity'),
             'expiring_units' => (int) StockBatch::where('quantity', '>', 0)->whereBetween('expiry_date', [$today, $soon])->sum('quantity'),
             'products_in_stock' => StockBalance::where('status', 'saleable')->where('quantity', '>', 0)->distinct('product_id')->count('product_id'),
+            // Counted in products, not pieces: stock of different products cannot be added up.
+            'damaged_products' => StockBalance::where('status', 'damaged')->where('quantity', '>', 0)->distinct('product_id')->count('product_id'),
+            'expired_products' => StockBatch::where('quantity', '>', 0)->where('expiry_date', '<', $today)->distinct('product_id')->count('product_id'),
+            'expiring_products' => StockBatch::where('quantity', '>', 0)->whereBetween('expiry_date', [$today, $soon])->distinct('product_id')->count('product_id'),
         ];
     }
 

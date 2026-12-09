@@ -142,8 +142,27 @@ class ProductSellModesTest extends TestCase
         $this->assertSame(1, $stats['sales']['orders']);
         $this->assertCount(12, $stats['months']);
 
-        // The type cannot be deleted while Fanta uses it.
-        $this->deleteJson("/api/v1/variation-types/{$type['id']}")->assertStatus(422);
+        // A product counted in pieces nobody buys, sold only by the Large, also uses the type.
+        $five = $this->postJson('/api/v1/products', [
+            'name' => '5alive', 'sku' => 'FIVE', 'packaging' => 'pet', 'category_id' => $this->category, 'base_unit_name' => 'Pcs',
+            'units' => [['name' => 'Small', 'factor' => 6, 'quantity' => 6], ['name' => 'Large', 'factor' => 24, 'quantity' => 24]],
+            'sells_single' => false, 'sells_variations' => true, 'sells_group' => false, 'variation_type_id' => $type['id'],
+        ])->assertCreated()->json('id');
+        $this->stockIn($five, 48);
+
+        // Deleting the type in use turns its products Regular: Fanta sells as its Small only, keeping its stock.
+        $this->deleteJson("/api/v1/variation-types/{$type['id']}")->assertOk()->assertJsonPath('products_changed', 2);
+        $this->assertDatabaseMissing('variation_types', ['id' => $type['id']]);
+        $f = Product::with('units.unit')->findOrFail($fantaP->id);
+        $this->assertNull($f->variation_type_id);
+        $this->assertSame('regular', $f->kind);
+        $this->assertSame(['Small'], $f->units->where('is_active', true)->map(fn ($u) => $u->unit->name)->values()->all());
+        $this->assertSame(6, $this->stock($fantaP->id)); // 10, less the 4 in the Party pack sold above
+        // 5alive is never sold in pieces: it keeps only its biggest variation.
+        $p5 = Product::with('units.unit')->findOrFail($five);
+        $this->assertSame(['Large'], $p5->units->where('is_active', true)->where('is_base', false)->map(fn ($u) => $u->unit->name)->values()->all());
+        $this->assertFalse($p5->sells_single);
+        $this->assertSame(48, $this->stock($five));
     }
 
     public function test_someone_made_a_van_salesman_on_the_users_page_gets_a_van(): void
