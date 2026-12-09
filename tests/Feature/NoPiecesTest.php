@@ -65,6 +65,25 @@ class NoPiecesTest extends TestCase
             'base_unit_name' => 'Pcs', 'base_quantity' => 1, 'units' => [['name' => 'Big', 'factor' => 24, 'quantity' => 24]]])->assertCreated()->json('id');
         $this->putJson("/api/v1/products/{$id}", ['name' => 'Berry Burst', 'sku' => 'BB', 'packaging' => 'pet', 'category_id' => $cat, 'kind' => 'regular',
             'base_unit_name' => 'Pcs', 'prices' => [['name' => 'Pcs', 'price' => 5150]]])->assertOk();
+        // Switched to Regular: still sold by the Big behind the scenes, priced on it, shown as Regular.
+        $r = \App\Modules\Catalogue\Models\Product::with('units.unit')->findOrFail($id);
+        $this->assertSame('regular', $r->kind);
+        $this->assertSame(['Big'], $r->units->where('is_active', true)->where('is_base', false)->map(fn ($u) => $u->unit->name)->values()->all());
+        $this->assertEquals(5150, DB::table('product_prices')->where('product_unit_id', $r->units->first(fn ($u) => $u->unit->name === 'Big')->id)->value('price'));
+        $this->assertTrue($r->sells($r->units->first(fn ($u) => $u->unit->name === 'Big')));
+        $this->assertFalse($r->sells($r->units->firstWhere('is_base', true)));
+        // A Regular product reads as a plain number everywhere, never "Bigs" or pieces.
+        app(StockService::class)->move($w, $id, 'saleable', 480, 'opening', ['note' => 't']);
+        $this->assertSame('20', \App\Support\Qty::text($r, 480));
+        $row = collect($this->getJson('/api/v1/stock/on-hand')->assertOk()->json('data'))->firstWhere('product.id', $id);
+        $this->assertSame('', $row['product']['pack']['name']);
+        $this->assertSame(24, $row['product']['pack']['factor']);
+        app(StockService::class)->move($w, $id, 'saleable', -480, 'adjustment', ['note' => 't']);
+
+        // An older one, before this was in place:
+        DB::table('products')->where('id', $id)->update(['kind' => null]);
+        DB::table('product_prices')->delete();
+        DB::table('product_prices')->insert(['store_id' => $store->id, 'price_list_id' => DB::table('price_lists')->value('id'), 'product_unit_id' => $r->units->firstWhere('is_base', true)->id, 'price' => 5150, 'created_at' => now(), 'updated_at' => now()]);
         DB::table('product_units')->where('product_id', $id)->where('is_base', false)->update(['is_active' => false]);
         DB::table('products')->where('id', $id)->update(['sells_single' => true, 'sells_variations' => false]);
         app(StockService::class)->move($w, $id, 'saleable', 480, 'opening', ['note' => 't']);
@@ -75,7 +94,6 @@ class NoPiecesTest extends TestCase
         $big = $p->units->first(fn ($u) => $u->unit->name === 'Big');
         $this->assertTrue((bool) $big->is_active);
         $this->assertFalse((bool) $p->sells_single);
-        $this->assertSame('variation', $p->kind);
         $this->assertEquals(5150, DB::table('product_prices')->where('product_unit_id', $big->id)->value('price'));
         $this->assertSame(480, (int) DB::table('stock_balances')->where('product_id', $id)->sum('quantity'));
 

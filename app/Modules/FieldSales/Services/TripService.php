@@ -368,7 +368,10 @@ class TripService
         // Base unit and biggest pack per product, so quantities can read "3 Crates + 4 Bottles" on screen.
         $packs = ProductUnit::with('unit:id,name')->whereIn('product_id', $tripLines->pluck('product_id'))->where('is_active', true)->get()->groupBy('product_id');
 
-        $lines = $tripLines->map(function (TripLine $l) use ($sold, $packs) {
+        $regular = \App\Support\Qty::regularIds($tripLines->pluck('product_id')->all());
+
+        $lines = $tripLines->map(function (TripLine $l) use ($sold, $packs, $regular) {
+            $reg = isset($regular[$l->product_id]);
             $units = (int) ($sold[$l->product_id]->units ?? 0);
             $mine = $packs[$l->product_id] ?? collect();
             $base = $mine->firstWhere('is_base', true);
@@ -377,9 +380,9 @@ class TripService
 
             return [
                 'product_id' => $l->product_id, 'name' => $l->product?->name, 'sku' => $l->product?->sku, 'size_label' => $l->product?->size_label,
-                'base_unit' => $base?->unit?->name, 'base_unit_id' => $base?->unit_id, 'pack' => $big ? ['name' => $big->unit?->name, 'factor' => $big->factor] : null,
+                'base_unit' => $reg ? null : $base?->unit?->name, 'base_unit_id' => $base?->unit_id, 'pack' => $big ? \App\Support\Qty::pack(['name' => $big->unit?->name, 'factor' => $big->factor], $reg) : null,
                 // Every variation, biggest first, so stock reads "3 Larges + 1 Small" and can be counted back in them.
-                'packs' => $all->map(fn ($u) => ['name' => $u->unit?->name, 'factor' => $u->factor, 'unit_id' => $u->unit_id])->all(),
+                'packs' => $all->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit?->name, 'factor' => $u->factor, 'unit_id' => $u->unit_id], $reg))->all(),
                 'base_sold' => $all->isEmpty() || (bool) ($l->product?->sells_single ?? true),
                 'issued' => $l->issued, 'sold' => $units, 'revenue' => (int) ($sold[$l->product_id]->revenue ?? 0),
                 'returned' => $l->returned, 'damaged' => $l->damaged, 'shortage' => $l->shortage,

@@ -42,11 +42,12 @@ class RepController extends Controller
         $vanUnits = \App\Modules\Catalogue\Models\ProductUnit::with('unit:id,name')->whereIn('product_id', $vanLines->pluck('product_id')->unique())
             ->where('is_active', true)->where('is_group', false)->get()->groupBy('product_id');
         $vanNames = \App\Modules\Catalogue\Models\Product::whereIn('id', $vanLines->pluck('product_id')->unique())->pluck('name', 'id');
-        $vanStock = $vanLines->groupBy('warehouse_id')->map(fn ($rows) => $rows->map(function ($r) use ($vanUnits, $vanNames) {
+        $vanRegular = \App\Support\Qty::regularIds($vanLines->pluck('product_id')->unique()->all());
+        $vanStock = $vanLines->groupBy('warehouse_id')->map(fn ($rows) => $rows->map(function ($r) use ($vanUnits, $vanNames, $vanRegular) {
             $units = $vanUnits[$r->product_id] ?? collect();
 
-            return ['product' => $vanNames[$r->product_id] ?? '', 'quantity' => (int) $r->qty, 'base_unit' => $units->firstWhere('is_base', true)?->unit?->name,
-                'packs' => $units->where('is_base', false)->sortByDesc('factor')->map(fn ($u) => ['name' => $u->unit?->name, 'factor' => $u->factor])->values()];
+            return ['product' => $vanNames[$r->product_id] ?? '', 'quantity' => (int) $r->qty, 'base_unit' => isset($vanRegular[$r->product_id]) ? null : $units->firstWhere('is_base', true)?->unit?->name,
+                'packs' => $units->where('is_base', false)->sortByDesc('factor')->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit?->name, 'factor' => $u->factor], isset($vanRegular[$r->product_id])))->values()];
         })->sortBy('product')->values());
         $routes = \Illuminate\Support\Facades\DB::table('rep_routes')->join('customer_groups', 'customer_groups.id', '=', 'rep_routes.customer_group_id')
             ->whereIn('rep_routes.user_id', $users->keys())->orderBy('customer_groups.name')->get(['rep_routes.user_id', 'customer_groups.id', 'customer_groups.name'])->groupBy('user_id');

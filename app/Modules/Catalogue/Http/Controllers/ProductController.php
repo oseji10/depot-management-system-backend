@@ -114,7 +114,8 @@ class ProductController extends Controller
             } else {
                 $this->syncGroup($product, $data);
             }
-            $this->assertSellsSomething($product);
+            $this->sellRegularInPack($product);
+            $this->assertSellsSomething($product->fresh());
             $this->syncPrices($product, $data['prices'] ?? []);
 
             return $product;
@@ -233,6 +234,7 @@ class ProductController extends Controller
             if (! $product->is_bundle && (array_key_exists('sells_group', $data) || array_key_exists('bundle_items', $data) || array_key_exists('units', $data))) {
                 $this->syncGroup($product->fresh(), $data);
             }
+            $this->sellRegularInPack($product);
             $this->assertSellsSomething($product->fresh());
             $this->syncPrices($product, $data['prices'] ?? []);
         });
@@ -316,8 +318,8 @@ class ProductController extends Controller
                 'reference' => $m->reference, 'note' => $m->note, 'warehouse' => $warehouses[$m->warehouse_id] ?? null, 'user' => $users[$m->user_id] ?? null,
                 'source_type' => $m->source_type ? class_basename($m->source_type) : null, 'source_id' => $m->source_id,
                 'product' => $p ? [
-                    'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'base_unit' => $p->baseUnit?->name,
-                    'packs' => $p->units->where('is_active', true)->where('is_base', false)->filter(fn ($u) => $u->unit)->map(fn ($u) => ['name' => $u->unit->name, 'factor' => $u->factor])->values(),
+                    'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'base_unit' => $p->kind === 'regular' ? null : $p->baseUnit?->name,
+                    'packs' => $p->units->where('is_active', true)->where('is_base', false)->where('is_group', false)->filter(fn ($u) => $u->unit)->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit->name, 'factor' => $u->factor], $p->kind === 'regular'))->values(),
                 ] : null,
             ];
         })->values();
@@ -525,6 +527,10 @@ class ProductController extends Controller
             $unitId = \App\Modules\Catalogue\Services\UnitNames::find($product->store_id, $row['name']);
             $pu = ProductUnit::where('product_id', $product->id)->where('unit_id', $unitId)->where('is_active', true)->first()
                 ?? throw ValidationException::withMessages(["prices.$i.price" => "{$product->name} is not sold as {$row['name']}."]);
+            // A Regular product counted in pieces is priced on the pack it is really sold in.
+            if ($pu->is_base && ! $product->fresh()->sells_single) {
+                $pu = ProductUnit::where('product_id', $product->id)->where('is_base', false)->where('is_group', false)->where('is_active', true)->orderByDesc('factor')->first() ?? $pu;
+            }
 
             $existing = ProductPrice::where('price_list_id', $list->id)->where('product_unit_id', $pu->id)->first();
             if (! $existing) {
@@ -634,8 +640,9 @@ class ProductController extends Controller
     private function applyKind(array &$data): void
     {
         $kind = $data['kind'] ?? null;
-        unset($data['kind']);
         if ($kind === null) {
+            unset($data['kind']);
+
             return;
         }
         [$data['sells_single'], $data['sells_variations'], $data['sells_group']] = match ($kind) {
@@ -643,6 +650,27 @@ class ProductController extends Controller
             'variation' => [true, true, false],
             'group' => [false, false, true],
         };
+    }
+
+    /**
+     * Nothing is sold in pieces. A Regular product whose single item is a piece (Pcs) but which has a pack (e.g. Big
+     * of 24) is sold in that pack: the pack stays on, the pieces stay the hidden count. It is still shown as Regular,
+     * with plain numbers and no variation names.
+     */
+    private function sellRegularInPack(Product $product): void
+    {
+        $product->refresh()->load('units.unit');
+        if ($product->is_bundle || $product->kind !== 'regular' || ! \App\Support\Qty::isPiece($product->units->firstWhere('is_base', true)?->unit?->name)) {
+            return;
+        }
+        $packs = $product->units->where('is_base', false)->where('is_group', false)->where('factor', '>', 1);
+        $pack = $packs->where('is_active', true)->sortByDesc('factor')->first() ?? $packs->sortByDesc('factor')->first();
+        if (! $pack) {
+            return;
+        }
+        $packs->where('id', '!=', $pack->id)->where('is_active', true)->each(fn ($u) => $u->update(['is_active' => false]));
+        $pack->is_active || $pack->update(['is_active' => true]);
+        $product->update(['sells_single' => false, 'sells_variations' => true, 'sells_group' => false]);
     }
 
     /** A product must be sellable some way: Regular, Variation or Group. */

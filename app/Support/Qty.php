@@ -17,11 +17,37 @@ class Qty
         return $name === null || trim($name) === '' || (bool) preg_match(self::PIECE, trim($name));
     }
 
+    /**
+     * Ids of the Regular products among these. Their packs are sent with no name, so screens show a plain number
+     * ("20"), and only products with variations show variation names ("20 Bigs").
+     *
+     * @param  array<int, int>  $productIds
+     * @return array<int, true>
+     */
+    public static function regularIds(array $productIds): array
+    {
+        return Product::withoutGlobalScopes()->whereIn('id', $productIds)->get(['id', 'kind', 'is_bundle', 'sells_group', 'sells_variations'])
+            ->filter(fn ($p) => $p->kind === 'regular')->mapWithKeys(fn ($p) => [$p->id => true])->all();
+    }
+
+    /** A pack as sent to screens: nameless for a Regular product. */
+    public static function pack(array $pack, bool $regular): array
+    {
+        return $regular ? ['name' => ''] + $pack : $pack;
+    }
+
     public static function text(Product $product, int $qty): string
     {
         $product->loadMissing('units.unit');
         $base = $product->units->firstWhere('is_base', true)?->unit?->name;
         $base = self::isPiece($base) ? null : $base;
+        if ($product->kind === 'regular') {
+            // Shown as a plain number of the product: in its pack when it is counted in pieces.
+            $pack = $product->units->where('is_base', false)->where('is_group', false)->where('is_active', true)->sortByDesc('factor')->first();
+            $n = $pack && ! $base ? $qty / $pack->factor : $qty;
+
+            return is_int($n) || floor($n) == $n ? number_format((int) $n) : rtrim(rtrim(number_format($n, 2), '0'), '.');
+        }
         $packs = $product->units->where('is_base', false)->where('is_group', false)->where('factor', '>', 1);
         $live = $packs->where('is_active', true);
         $packs = ($live->isNotEmpty() ? $live : $packs->sortByDesc('factor')->take(1))->sortByDesc('factor')->values();

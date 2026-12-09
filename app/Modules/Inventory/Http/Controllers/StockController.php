@@ -46,9 +46,10 @@ class StockController extends Controller
         $warehouses = Warehouse::whereIn('id', $rows->pluck('warehouse_id'))->get(['id', 'name'])->keyBy('id');
         $packs = $this->largestPacks($rows->pluck('product_id')->all());
         $allPacks = $this->allPacks($rows->pluck('product_id')->all());
+        $regular = \App\Support\Qty::regularIds($rows->pluck('product_id')->all());
         $levels = ReorderLevel::whereIn('product_id', $rows->pluck('product_id'))->get()->keyBy(fn ($r) => "{$r->warehouse_id}:{$r->product_id}");
 
-        $paginator->setCollection($rows->map(function ($r) use ($products, $warehouses, $packs, $allPacks, $levels) {
+        $paginator->setCollection($rows->map(function ($r) use ($products, $warehouses, $packs, $allPacks, $levels, $regular) {
             $p = $products[$r->product_id];
             $level = $levels["{$r->warehouse_id}:{$r->product_id}"]->min_quantity ?? null;
 
@@ -56,7 +57,7 @@ class StockController extends Controller
                 'warehouse' => $warehouses[$r->warehouse_id],
                 'product' => [
                     'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'size_label' => $p->size_label,
-                    'category' => $p->category?->name, 'base_unit' => $p->baseUnit?->name, 'pack' => $packs[$p->id] ?? null, 'packs' => $allPacks[$p->id] ?? [],
+                    'category' => $p->category?->name, 'base_unit' => isset($regular[$p->id]) ? null : $p->baseUnit?->name, 'pack' => $packs[$p->id] ?? null, 'packs' => $allPacks[$p->id] ?? [],
                 ],
                 'saleable' => (int) $r->saleable, 'damaged' => (int) $r->damaged, 'expired' => (int) $r->expired, 'total' => (int) $r->total,
                 'reorder_level' => $level,
@@ -92,7 +93,8 @@ class StockController extends Controller
         $packs = $this->largestPacks($levels->pluck('product_id')->unique()->all());
         // So quantities read "20 Larges", never pieces.
         $allPacks = $this->allPacks($levels->pluck('product_id')->unique()->all());
-        $bases = ProductUnit::with('unit:id,name')->whereIn('product_id', $levels->pluck('product_id')->unique())->where('is_base', true)->get()->mapWithKeys(fn ($u) => [$u->product_id => $u->unit?->name]);
+        $reorderRegular = \App\Support\Qty::regularIds($levels->pluck('product_id')->unique()->all());
+        $bases = ProductUnit::with('unit:id,name')->whereIn('product_id', $levels->pluck('product_id')->unique())->where('is_base', true)->get()->mapWithKeys(fn ($u) => [$u->product_id => isset($reorderRegular[$u->product_id]) ? null : $u->unit?->name]);
 
         $rows = $levels->map(function ($l) use ($stock, $sold, $packs, $allPacks, $bases, $cover) {
             $key = "{$l->warehouse_id}:{$l->product_id}";
@@ -184,23 +186,27 @@ class StockController extends Controller
     /** Largest active pack per product, for showing "5 crates 3 bottles" instead of 63. */
     private function largestPacks(array $productIds): array
     {
+        $regular = \App\Support\Qty::regularIds($productIds);
+
         return ProductUnit::query()
             ->whereIn('product_id', $productIds)->where('is_active', true)->where('is_base', false)
             ->with('unit:id,name')->get()
             ->groupBy('product_id')
             ->map(fn ($units) => $units->sortByDesc('factor')->first())
-            ->map(fn ($u) => ['name' => $u->unit->name, 'factor' => $u->factor])
+            ->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit->name, 'factor' => $u->factor], isset($regular[$u->product_id])))
             ->all();
     }
 
     /** Every active variation bigger than one bottle/can, biggest first, so stock can read "2 crates + 1 half pack + 3 bottles". */
     private function allPacks(array $productIds): array
     {
+        $regular = \App\Support\Qty::regularIds($productIds);
+
         return ProductUnit::query()
             ->whereIn('product_id', $productIds)->where('is_active', true)->where('is_base', false)
             ->with('unit:id,name')->get()
             ->groupBy('product_id')
-            ->map(fn ($units) => $units->sortByDesc('factor')->map(fn ($u) => ['name' => $u->unit->name, 'factor' => $u->factor])->values()->all())
+            ->map(fn ($units) => $units->sortByDesc('factor')->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit->name, 'factor' => $u->factor], isset($regular[$u->product_id])))->values()->all())
             ->all();
     }
 }

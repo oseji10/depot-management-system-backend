@@ -80,13 +80,14 @@ class ExpiryController extends Controller
     private function ways(array $productIds): array
     {
         $single = Product::whereIn('id', $productIds)->pluck('sells_single', 'id');
+        $regular = \App\Support\Qty::regularIds($productIds);
 
         return \App\Modules\Catalogue\Models\ProductUnit::with('unit:id,name')->whereIn('product_id', $productIds)->where('is_active', true)->where('is_group', false)
-            ->get()->groupBy('product_id')->map(function ($units, $pid) use ($single) {
+            ->get()->groupBy('product_id')->map(function ($units, $pid) use ($single, $regular) {
                 $base = $units->firstWhere('is_base', true);
-                $packs = $units->where('is_base', false)->sortByDesc('factor')->map(fn ($u) => ['name' => $u->unit?->name, 'factor' => (int) $u->factor, 'unit_id' => $u->unit_id])->values()->all();
+                $packs = $units->where('is_base', false)->sortByDesc('factor')->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit?->name, 'factor' => (int) $u->factor, 'unit_id' => $u->unit_id], isset($regular[$pid])))->values()->all();
 
-                return ['base_unit' => $base?->unit?->name, 'base_unit_id' => $base?->unit_id, 'base_sold' => $packs === [] || (bool) ($single[$pid] ?? true), 'packs' => $packs];
+                return ['base_unit' => isset($regular[$pid]) ? null : $base?->unit?->name, 'base_unit_id' => $base?->unit_id, 'base_sold' => $packs === [] || (bool) ($single[$pid] ?? true), 'packs' => $packs];
             })->all();
     }
 

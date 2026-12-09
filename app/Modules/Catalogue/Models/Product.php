@@ -18,7 +18,7 @@ class Product extends Model
         'store_id', 'sku', 'name', 'brand', 'size_label', 'packaging', 'is_returnable', 'tracks_expiry', 'expiry_alert_days',
         'category_id', 'rebate_category_id', 'base_unit_id', 'units_per_case', 'is_active', 'image_path',
         'bottle_container_id', 'crate_container_id', 'is_bundle',
-        'variation_type_id', 'sells_single', 'sells_variations', 'sells_group',
+        'variation_type_id', 'sells_single', 'sells_variations', 'sells_group', 'kind',
     ];
 
     protected $hidden = ['image_path'];
@@ -66,6 +66,10 @@ class Product extends Model
     /** regular | variation | group: the one way this product is sold. */
     public function getKindAttribute(): string
     {
+        // As saved on the product form. A Regular product counted in pieces sells its pack behind the scenes.
+        if (in_array($this->attributes['kind'] ?? null, ['regular', 'variation', 'group'], true) && ! $this->is_bundle) {
+            return $this->attributes['kind'];
+        }
         if ($this->is_bundle || (($this->sells_group ?? false) && ! ($this->sells_variations ?? false))) {
             return 'group';
         }
