@@ -12,11 +12,28 @@ class ProductUnit extends Model
 {
     use Auditable, BelongsToStore;
 
-    protected $fillable = ['store_id', 'product_id', 'unit_id', 'factor', 'quantity', 'barcode', 'is_base', 'is_group', 'is_active'];
+    protected $fillable = ['store_id', 'product_id', 'unit_id', 'factor', 'quantity', 'barcode', 'cost_price', 'is_base', 'is_group', 'is_active'];
+
+    /**
+     * Cost prices are sensitive: hidden everywhere (van app, tills, sales screens) unless a screen for people who may see
+     * prices shows them on purpose (ProductUnit::showCosts).
+     */
+    protected $hidden = ['cost_price'];
 
     protected function casts(): array
     {
-        return ['factor' => 'integer', 'is_base' => 'boolean', 'is_group' => 'boolean', 'is_active' => 'boolean'];
+        return ['factor' => 'integer', 'cost_price' => 'float', 'is_base' => 'boolean', 'is_group' => 'boolean', 'is_active' => 'boolean'];
+    }
+
+    /** Shows the cost price on these product units when the person may see prices (pricing.view). */
+    public static function showCosts(iterable $units, ?\App\Models\User $user): void
+    {
+        if (! $user?->can('pricing.view')) {
+            return;
+        }
+        foreach ($units as $u) {
+            $u->makeVisible('cost_price');
+        }
     }
 
     public function product(): BelongsTo

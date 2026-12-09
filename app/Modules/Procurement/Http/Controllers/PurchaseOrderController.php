@@ -161,8 +161,8 @@ class PurchaseOrderController extends Controller
     }
 
     /**
-     * Frozen at order time so later pack-size edits never rewrite history. A line with no cost takes today's price-list
-     * price for that product and unit.
+     * Frozen at order time so later pack-size edits never rewrite history. A line with no cost takes the cost price set
+     * on the product for that unit, else today's price-list price.
      */
     private function resolveLines(array $lines): array
     {
@@ -173,9 +173,13 @@ class PurchaseOrderController extends Controller
             $cost = $l['unit_cost'] ?? null;
 
             if ($cost === null || $cost === '') {
-                $prices ??= app(\App\Modules\Catalogue\Services\PriceResolver::class)->effective()->keyBy('product_unit_id');
-                $pu = \App\Modules\Catalogue\Models\ProductUnit::where('product_id', $l['product_id'])->where('unit_id', $l['unit_id'])->value('id');
-                $cost = $pu && isset($prices[$pu]) ? $prices[$pu]['price'] : throw \Illuminate\Validation\ValidationException::withMessages(["lines.{$i}.unit_cost" => 'This product has no price in the price list for that unit. Enter a cost, or set the price first.']);
+                $unit = \App\Modules\Catalogue\Models\ProductUnit::where('product_id', $l['product_id'])->where('unit_id', $l['unit_id'])->first();
+                if ($unit?->cost_price !== null && (float) $unit->cost_price > 0) {
+                    $cost = $unit->cost_price;
+                } else {
+                    $prices ??= app(\App\Modules\Catalogue\Services\PriceResolver::class)->effective()->keyBy('product_unit_id');
+                    $cost = $unit && isset($prices[$unit->id]) ? $prices[$unit->id]['price'] : throw \Illuminate\Validation\ValidationException::withMessages(["lines.{$i}.unit_cost" => 'This product has no cost price or price for that unit. Enter a cost, or set the cost price on the product.']);
+                }
             }
 
             return ['product_id' => $l['product_id'], 'unit_id' => $l['unit_id'], 'quantity' => $l['quantity'], 'unit_cost' => $cost, 'factor' => $factor];

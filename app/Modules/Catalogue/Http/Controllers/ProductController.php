@@ -72,6 +72,8 @@ class ProductController extends Controller
         $default = PriceList::where('is_default', true)->value('id');
         $priced = $default ? ProductPrice::where('price_list_id', $default)->whereIn('product_unit_id', $rows->getCollection()->flatMap(fn ($p) => $p->units->pluck('id')))->pluck('price', 'product_unit_id') : collect();
         $rows->getCollection()->each(fn ($p) => $p->units->each(fn ($u) => $u->setAttribute('price', isset($priced[$u->id]) ? (float) $priced[$u->id] : null)));
+        // Cost prices, only for people who may see prices (never van salesmen or cashiers).
+        ProductUnit::showCosts($rows->getCollection()->flatMap(fn ($p) => $p->units), $request->user());
 
         // Products with a Group option: how many groups can be made from what is in stock.
         $groups = $rows->getCollection()->filter(fn ($p) => ! $p->is_bundle && $p->sells_group)
@@ -87,9 +89,12 @@ class ProductController extends Controller
         return response()->json($rows);
     }
 
-    public function show(int $id): JsonResponse
+    public function show(Request $request, int $id): JsonResponse
     {
-        return response()->json(Product::with(self::with())->findOrFail($id));
+        $product = Product::with(self::with())->findOrFail($id);
+        ProductUnit::showCosts($product->units, $request->user());
+
+        return response()->json($product);
     }
 
     public function store(Request $request): JsonResponse
@@ -98,8 +103,9 @@ class ProductController extends Controller
         $this->resolveVariationNames($request, $storeId);
         $data = $request->validate($this->rules($storeId));
         $this->applyKind($data);
+        $canCost = (bool) $request->user()?->can('pricing.view');
 
-        $product = DB::transaction(function () use ($data, $storeId) {
+        $product = DB::transaction(function () use ($data, $storeId, $canCost) {
             $product = Product::create([
                 // Sent by the product form; an older caller that does not send them gets what it describes.
                 'sells_single' => true, 'sells_variations' => ! empty($data['units']), 'sells_group' => false,
@@ -116,7 +122,7 @@ class ProductController extends Controller
             }
             $this->sellRegularInPack($product);
             $this->assertSellsSomething($product->fresh());
-            $this->syncPrices($product, $data['prices'] ?? []);
+            $this->syncPrices($product, $data['prices'] ?? [], $canCost);
 
             return $product;
         });
@@ -172,7 +178,8 @@ class ProductController extends Controller
         $newBase = isset($data['base_unit_id']) ? (int) $data['base_unit_id'] : null;
         unset($data['base_unit_id'], $data['is_bundle']); // a product cannot turn into a bundle or back once made
 
-        DB::transaction(function () use ($product, &$data, $newBase) {
+        $canCost = (bool) $request->user()?->can('pricing.view');
+        DB::transaction(function () use ($product, &$data, $newBase, $canCost) {
             if ($newBase !== null && $newBase !== (int) $product->base_unit_id) {
                 // Stock is counted in the smallest variation. Swapping it for one of a different size would change what
                 // every stock number means, so it is only allowed before the product has any stock or sales.
@@ -236,7 +243,7 @@ class ProductController extends Controller
             }
             $this->sellRegularInPack($product);
             $this->assertSellsSomething($product->fresh());
-            $this->syncPrices($product, $data['prices'] ?? []);
+            $this->syncPrices($product, $data['prices'] ?? [], $canCost);
         });
 
         return response()->json($product->fresh(self::with()));
@@ -511,8 +518,10 @@ class ProductController extends Controller
     /**
      * Prices typed on the product form go into the standard (default) price list, one per way the product is sold.
      * An empty price leaves what is there. Every change is recorded (Price history), like changes made on the Price lists page.
+     * Each row may also carry the cost price of that way it is sold (saved on the variation itself, also in Price history);
+     * only people who may see prices can set it.
      */
-    private function syncPrices(Product $product, array $prices): void
+    private function syncPrices(Product $product, array $prices, bool $costs = false): void
     {
         if ($prices === []) {
             return;
@@ -521,15 +530,24 @@ class ProductController extends Controller
             ?? PriceList::create(['store_id' => $product->store_id, 'name' => 'Standard', 'type' => 'standard', 'priority' => 0, 'is_default' => true, 'is_active' => true]);
 
         foreach ($prices as $i => $row) {
-            if (! isset($row['price']) || $row['price'] === '' || $row['price'] === null) {
+            $hasPrice = isset($row['price']) && $row['price'] !== '' && $row['price'] !== null;
+            $hasCost = $costs && isset($row['cost']) && $row['cost'] !== '' && $row['cost'] !== null;
+            if (! $hasPrice && ! $hasCost) {
                 continue;
             }
             $unitId = \App\Modules\Catalogue\Services\UnitNames::find($product->store_id, $row['name']);
             $pu = ProductUnit::where('product_id', $product->id)->where('unit_id', $unitId)->where('is_active', true)->first()
-                ?? throw ValidationException::withMessages(["prices.$i.price" => "{$product->name} is not sold as {$row['name']}."]);
+                ?? throw ValidationException::withMessages(["prices.$i.".($hasPrice ? 'price' : 'cost') => "{$product->name} is not sold as {$row['name']}."]);
             // A Regular product counted in pieces is priced on the pack it is really sold in.
             if ($pu->is_base && ! $product->fresh()->sells_single) {
                 $pu = ProductUnit::where('product_id', $product->id)->where('is_base', false)->where('is_group', false)->where('is_active', true)->orderByDesc('factor')->first() ?? $pu;
+            }
+
+            if ($hasCost && ($pu->cost_price === null || (float) $pu->cost_price !== (float) $row['cost'])) {
+                $pu->update(['cost_price' => $row['cost']]);
+            }
+            if (! $hasPrice) {
+                continue;
             }
 
             $existing = ProductPrice::where('price_list_id', $list->id)->where('product_unit_id', $pu->id)->first();
@@ -542,44 +560,60 @@ class ProductController extends Controller
     }
 
     /**
-     * Price history: every selling price set or changed (on the product form or the Price lists page), newest first,
-     * with who did it. Read from the audit trail kept for prices.
+     * Price history: every selling price set or changed (on the product form or the Price lists page), and every cost price
+     * set or changed on the product form, newest first, with who did it. Read from the audit trail kept for prices.
+     * Cost price changes are left out for people who may not see prices.
      */
     public function priceHistory(Request $request): JsonResponse
     {
         $storeId = $this->access->requireStoreId();
         $type = (new ProductPrice)->getMorphClass();
+        $unitType = (new ProductUnit)->getMorphClass();
+        $costs = (bool) $request->user()?->can('pricing.view') && \Illuminate\Support\Facades\Schema::hasColumn('product_units', 'cost_price');
 
-        $logs = DB::table('audit_logs')->where('audit_logs.store_id', $storeId)->where('audit_logs.auditable_type', $type)
-            ->leftJoin('product_prices as pp', 'pp.id', '=', 'audit_logs.auditable_id')
-            ->leftJoin('product_units as pu', 'pu.id', '=', 'pp.product_unit_id')
+        $logs = DB::table('audit_logs')->where('audit_logs.store_id', $storeId)
+            ->where(fn ($w) => $w->where('audit_logs.auditable_type', $type)
+                ->when($costs, fn ($o) => $o->orWhere(fn ($c) => $c->where('audit_logs.auditable_type', $unitType)->where('audit_logs.new_values', 'like', '%"cost_price"%'))))
+            ->leftJoin('product_prices as pp', fn ($j) => $j->on('pp.id', '=', 'audit_logs.auditable_id')->where('audit_logs.auditable_type', '=', $type))
+            ->leftJoin('product_units as pu', fn ($j) => $j->where(fn ($w) => $w->where('audit_logs.auditable_type', '=', $unitType)->whereColumn('pu.id', 'audit_logs.auditable_id'))
+                ->orWhereColumn('pu.id', 'pp.product_unit_id'))
             ->when($request->query('product_id'), fn ($q, $v) => $q->where('pu.product_id', $v))
             ->when($request->query('search'), fn ($q, $v) => $q->whereIn('pu.product_id', Product::where('name', 'like', "%{$v}%")->orWhere('sku', 'like', "%{$v}%")->select('id')))
+            ->when(in_array($request->query('type'), ['selling', 'cost'], true), fn ($q) => $q->where('audit_logs.auditable_type', $request->query('type') === 'cost' ? $unitType : $type))
             ->orderByDesc('audit_logs.id')
-            ->select('audit_logs.id', 'audit_logs.event', 'audit_logs.old_values', 'audit_logs.new_values', 'audit_logs.user_id', 'audit_logs.created_at', 'pp.product_unit_id', 'pp.price_list_id')
+            ->select('audit_logs.id', 'audit_logs.event', 'audit_logs.auditable_type', 'audit_logs.auditable_id', 'audit_logs.old_values', 'audit_logs.new_values', 'audit_logs.user_id', 'audit_logs.created_at', 'pp.product_unit_id', 'pp.price_list_id')
             ->paginate(50);
 
         $rows = collect($logs->items());
-        $decoded = $rows->map(function ($r) {
+        $decoded = $rows->map(function ($r) use ($unitType) {
             $old = json_decode((string) $r->old_values, true) ?: [];
             $new = json_decode((string) $r->new_values, true) ?: [];
+            $isCost = $r->auditable_type === $unitType;
 
-            return ['r' => $r, 'old' => $old, 'new' => $new,
-                'unit' => (int) ($r->product_unit_id ?? $new['product_unit_id'] ?? $old['product_unit_id'] ?? 0),
-                'list' => (int) ($r->price_list_id ?? $new['price_list_id'] ?? $old['price_list_id'] ?? 0)];
+            return ['r' => $r, 'old' => $old, 'new' => $new, 'cost' => $isCost,
+                'unit' => $isCost ? (int) $r->auditable_id : (int) ($r->product_unit_id ?? $new['product_unit_id'] ?? $old['product_unit_id'] ?? 0),
+                'list' => $isCost ? 0 : (int) ($r->price_list_id ?? $new['price_list_id'] ?? $old['price_list_id'] ?? 0)];
         });
         $units = ProductUnit::with(['unit:id,name', 'product:id,name,sku'])->whereIn('id', $decoded->pluck('unit')->filter())->get()->keyBy('id');
         $lists = PriceList::whereIn('id', $decoded->pluck('list')->filter())->pluck('name', 'id');
         $users = \App\Models\User::whereIn('id', $rows->pluck('user_id')->filter())->pluck('name', 'id');
 
-        $data = $decoded->map(fn ($d) => [
-            'id' => $d['r']->id, 'at' => $d['r']->created_at, 'event' => $d['r']->event,
-            'product' => $units[$d['unit']]->product ?? null, 'sold_as' => $units[$d['unit']]->unit->name ?? null,
-            'price_list' => $lists[$d['list']] ?? null,
-            'old_price' => isset($d['old']['price']) ? (float) $d['old']['price'] : null,
-            'new_price' => $d['r']->event === 'deleted' ? null : (isset($d['new']['price']) ? (float) $d['new']['price'] : null),
-            'user' => $users[$d['r']->user_id] ?? null,
-        ])->values();
+        $data = $decoded->map(function ($d) use ($units, $lists, $users) {
+            $key = $d['cost'] ? 'cost_price' : 'price';
+            $old = isset($d['old'][$key]) ? (float) $d['old'][$key] : null;
+            $new = $d['r']->event === 'deleted' ? null : (isset($d['new'][$key]) ? (float) $d['new'][$key] : null);
+
+            return [
+                'id' => $d['r']->id, 'at' => $d['r']->created_at,
+                // A cost price typed for the first time counts as new, like a new selling price.
+                'event' => $d['cost'] && $old === null ? 'created' : $d['r']->event,
+                'type' => $d['cost'] ? 'cost' : 'selling',
+                'product' => $units[$d['unit']]->product ?? null, 'sold_as' => $units[$d['unit']]->unit->name ?? null,
+                'price_list' => $d['cost'] ? null : ($lists[$d['list']] ?? null),
+                'old_price' => $old, 'new_price' => $new,
+                'user' => $users[$d['r']->user_id] ?? null,
+            ];
+        })->values();
 
         return response()->json(['data' => $data, 'current_page' => $logs->currentPage(), 'last_page' => $logs->lastPage(), 'total' => $logs->total(), 'per_page' => $logs->perPage()]);
     }
@@ -614,14 +648,26 @@ class ProductController extends Controller
             $retail += (int) round($qty * ($per ?? 0));
         }
 
-        // What the stock cost: each product's average cost (product_costs) times the quantity here.
+        // What the stock cost: each product's average cost (product_costs) times the quantity here. A product with no
+        // recorded cost yet (no goods received) uses the cost price set on it instead.
         $storeId = $this->access->requireStoreId();
         $costs = DB::table('product_costs')->where('store_id', $storeId)->get(['product_id', 'value', 'quantity'])->keyBy('product_id');
+        $setCost = [];
+        foreach ($products as $p) {
+            foreach ($p->units->where('is_group', false) as $u) {
+                if ($u->cost_price !== null && (float) $u->cost_price > 0) {
+                    $each = \App\Support\Money::kobo($u->cost_price) / max(1, $u->factor);
+                    $setCost[$p->id] = isset($setCost[$p->id]) ? min($setCost[$p->id], $each) : $each;
+                }
+            }
+        }
         $inventory = 0;
         foreach ($stock as $productId => $qty) {
             $c = $costs[$productId] ?? null;
             if ($qty > 0 && $c && $c->quantity > 0) {
                 $inventory += (int) round($c->value * $qty / $c->quantity);
+            } elseif ($qty > 0 && isset($setCost[$productId])) {
+                $inventory += (int) round($setCost[$productId] * $qty);
             }
         }
 
@@ -931,6 +977,8 @@ class ProductController extends Controller
             'prices' => ['sometimes', 'array', 'max:20'],
             'prices.*.name' => ['required', 'string', 'max:50'],
             'prices.*.price' => ['nullable', 'numeric', 'min:0', 'max:100000000'],
+            // Cost price (naira) of that way it is sold: what the depot pays for one.
+            'prices.*.cost' => ['nullable', 'numeric', 'min:0', 'max:100000000'],
             'sells_single' => ['sometimes', 'boolean'],
             'sells_variations' => ['sometimes', 'boolean'],
             'sells_group' => ['sometimes', 'boolean'],
