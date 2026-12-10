@@ -126,14 +126,84 @@ class StockController extends Controller
             ->select('reorder_levels.*')->addSelect(['saleable' => $saleable])
             ->with(['product:id,name,sku', 'warehouse:id,name'])
             ->get()
-            ->filter(fn ($r) => (int) $r->saleable < $r->min_quantity)
-            ->map(fn ($r) => [
-                'warehouse' => $r->warehouse, 'product' => $r->product,
-                'saleable' => (int) $r->saleable, 'min_quantity' => $r->min_quantity,
-                'shortfall' => $r->min_quantity - (int) $r->saleable,
-            ])->values();
+            ->filter(fn ($r) => (int) $r->saleable < $r->min_quantity)->values();
+
+        // So the figures read "20 Larges", never pieces.
+        $ids = $rows->pluck('product_id')->unique()->all();
+        $packs = $this->largestPacks($ids);
+        $allPacks = $this->allPacks($ids);
+        $regular = \App\Support\Qty::regularIds($ids);
+        $bases = ProductUnit::with('unit:id,name')->whereIn('product_id', $ids)->where('is_base', true)->get()->mapWithKeys(fn ($u) => [$u->product_id => isset($regular[$u->product_id]) ? null : $u->unit?->name]);
+
+        $rows = $rows->map(fn ($r) => [
+            'warehouse' => $r->warehouse,
+            'product' => [...($r->product?->only(['id', 'name', 'sku']) ?? []), 'base_unit' => $bases[$r->product_id] ?? null, 'pack' => $packs[$r->product_id] ?? null, 'packs' => $allPacks[$r->product_id] ?? []],
+            'saleable' => (int) $r->saleable, 'min_quantity' => $r->min_quantity,
+            'shortfall' => $r->min_quantity - (int) $r->saleable,
+        ])->values();
 
         return response()->json(['data' => $rows]);
+    }
+
+    /**
+     * One product on the Stock on hand page: what is where (saleable, damaged, expired), every delivery of it (supply
+     * history: when, which receipt, from which supplier, how much and at what cost), and its latest stock movements.
+     */
+    public function product(Request $request, int $id): JsonResponse
+    {
+        $product = Product::with(['category:id,name', 'baseUnit:id,name'])->findOrFail($id);
+        $regular = \App\Support\Qty::regularIds([$product->id]);
+
+        $where = StockBalance::query()->where('product_id', $product->id)->with('warehouse:id,name')->get()->groupBy('warehouse_id')->map(fn ($g) => [
+            'warehouse' => $g->first()->warehouse?->name, 'saleable' => (int) $g->where('status', 'saleable')->sum('quantity'),
+            'damaged' => (int) $g->where('status', 'damaged')->sum('quantity'), 'expired' => (int) $g->where('status', 'expired')->sum('quantity'),
+        ])->filter(fn ($r) => $r['saleable'] || $r['damaged'] || $r['expired'])->values();
+
+        // Receipts this person may see (branch rules apply through the model), posted or reversed.
+        $receipts = \App\Modules\Procurement\Models\GoodsReceipt::query()->whereIn('status', ['posted', 'reversed'])
+            ->whereIn('id', DB::table('goods_receipt_lines')->where('product_id', $product->id)->select('goods_receipt_id'))
+            ->with(['supplier:id,name', 'warehouse:id,name'])->orderByDesc('received_on')->orderByDesc('id')->limit(200)->get()->keyBy('id');
+        $lines = DB::table('goods_receipt_lines as l')->leftJoin('units as u', 'u.id', '=', 'l.unit_id')
+            ->where('l.product_id', $product->id)->whereIn('l.goods_receipt_id', $receipts->keys())
+            ->get(['l.id', 'l.goods_receipt_id', 'l.factor', 'l.delivered', 'l.accepted', 'l.damaged', 'l.rejected', 'l.unit_cost', 'u.name as unit']);
+        $showCost = (bool) $request->user()?->can('goods-receipts.view');
+
+        $supply = $lines->map(function ($l) use ($receipts, $showCost) {
+            $r = $receipts[$l->goods_receipt_id];
+
+            return [
+                'receipt_id' => $r->id, 'number' => $r->number, 'received_on' => $r->received_on?->toDateString(), 'status' => $r->status,
+                'supplier' => $r->supplier?->name, 'supplier_reference' => $r->supplier_reference, 'warehouse' => $r->warehouse?->name,
+                'unit' => \App\Support\Qty::isPiece($l->unit) ? null : $l->unit, 'factor' => (int) $l->factor,
+                'delivered' => (int) $l->delivered, 'accepted' => (int) $l->accepted, 'damaged' => (int) $l->damaged, 'rejected' => (int) $l->rejected,
+                // In the hidden count, so the page can write it the same way as stock ("20 Full crates").
+                'accepted_base' => (int) $l->accepted * (int) $l->factor,
+                'unit_cost' => $showCost ? (float) $l->unit_cost : null, 'value' => $showCost ? round($l->accepted * (float) $l->unit_cost, 2) : null,
+            ];
+        })->sortByDesc(fn ($x) => $x['received_on'].sprintf('%010d', $x['receipt_id']))->values();
+        $posted = $supply->where('status', 'posted');
+
+        $moves = StockMovement::query()->where('product_id', $product->id)->with(['warehouse:id,name', 'user:id,name'])
+            ->orderByDesc('occurred_at')->orderByDesc('id')->limit(25)->get()->map(fn ($m) => [
+                'id' => $m->id, 'at' => $m->occurred_at?->toIso8601String(), 'type' => $m->movement_type, 'status' => $m->status, 'quantity' => (int) $m->quantity,
+                'reference' => $m->reference, 'warehouse' => $m->warehouse?->name, 'user' => $m->user?->name,
+            ]);
+
+        return response()->json([
+            'product' => [
+                'id' => $product->id, 'name' => $product->name, 'sku' => $product->sku, 'size_label' => $product->size_label, 'category' => $product->category?->name,
+                'base_unit' => isset($regular[$product->id]) ? null : $product->baseUnit?->name,
+                'pack' => $this->largestPacks([$product->id])[$product->id] ?? null, 'packs' => $this->allPacks([$product->id])[$product->id] ?? [],
+            ],
+            'where' => $where,
+            'supply' => $supply,
+            'supply_summary' => [
+                'deliveries' => $posted->count(), 'received_base' => (int) $posted->sum('accepted_base'),
+                'value' => $showCost ? round((float) $posted->sum('value'), 2) : null,
+                'last_received_on' => $posted->max('received_on'), 'suppliers' => $posted->pluck('supplier')->filter()->unique()->values(),
+            ],
+            'movements' => $moves,
+        ]);
     }
 
     public function movements(Request $request): JsonResponse

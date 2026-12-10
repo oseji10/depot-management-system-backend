@@ -204,6 +204,7 @@ Route::prefix('v1')->group(function () {
         Route::get('stock/on-hand', [StockController::class, 'onHand'])->middleware('can:inventory.view');
         Route::get('stock/reorder-suggestions', [StockController::class, 'reorderSuggestions'])->middleware('can:inventory.view');
         Route::get('stock/low-stock', [StockController::class, 'lowStock'])->middleware('can:inventory.view');
+        Route::get('stock/products/{id}', [StockController::class, 'product'])->middleware('can:inventory.view');
         Route::get('stock/expiry', [ExpiryController::class, 'index'])->middleware('can:inventory.view');
         Route::post('stock/expiry/assign', [ExpiryController::class, 'assign'])->middleware('can:inventory.adjust');
         Route::post('stock/expiry/write-off', [ExpiryController::class, 'writeOff'])->middleware('can:inventory.adjust');

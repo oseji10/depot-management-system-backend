@@ -57,6 +57,17 @@ class RecountReceiptTest extends TestCase
         $this->artisan('receipts:recount', ['receipt' => $number, '--fix' => true])->assertSuccessful();
         $this->assertSame(377 * 24, $bal('saleable'));
 
+        // The Stock on hand page's product panel: where it is, and its supply history.
+        $d = $this->getJson("/api/v1/stock/products/{$p['id']}")->assertOk()->json();
+        $this->assertSame(377 * 24, $d['where'][0]['saleable']);
+        $this->assertSame('Full crate', $d['supply'][0]['unit']);
+        $this->assertSame(377, $d['supply'][0]['accepted']);
+        $this->assertSame(377 * 24, $d['supply_summary']['received_base']);
+        $this->assertSame(['Coca Cola'], $d['supply_summary']['suppliers']);
+        $this->assertEquals(2262000, $d['supply_summary']['value']);
+        $this->assertNotEmpty($d['movements']);
+        $this->getJson('/api/v1/stock/low-stock')->assertOk();
+
         // And the receipt can still be reversed cleanly.
         $this->postJson("/api/v1/goods-receipts/{$grn['id']}/reverse", ['reason' => 'test'])->assertOk();
         $this->assertSame(0, $bal('saleable'));
