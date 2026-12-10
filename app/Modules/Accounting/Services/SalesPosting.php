@@ -24,11 +24,20 @@ class SalesPosting
     {
     }
 
+    /**
+     * The posting key of a sale's journal. It carries the sale number as well as the id: if sale ids are ever reused (the
+     * sales table emptied in the database), a new sale must never be taken for an old one and left unposted.
+     */
+    public static function saleKey(Sale $sale): string
+    {
+        return "sale:{$sale->id}:{$sale->number}";
+    }
+
     public function sale(Sale $sale, User $actor): void
     {
         $this->ledger->post($sale->store_id, [
             'date' => $sale->sold_at->toDateString(), 'memo' => "Sale {$sale->number}", 'branch_id' => $sale->branch_id,
-            'source' => $sale, 'posting_key' => "sale:{$sale->id}", 'user_id' => $actor->id,
+            'source' => $sale, 'posting_key' => self::saleKey($sale), 'user_id' => $actor->id,
             'lines' => [
                 ['account' => 'receivables', 'debit' => $sale->total + $sale->deposit_total],
                 ['account' => 'sales', 'credit' => $sale->total],
@@ -101,7 +110,16 @@ class SalesPosting
             $this->reverseEntry($sale->store_id, "salepay:{$payment->id}", $actor, $reason);
         }
 
-        $this->reverseEntry($sale->store_id, "sale:{$sale->id}", $actor, $reason);
+        // Sales posted before the key carried the number used "sale:{id}"; that entry is only this sale's if it was posted
+        // after the sale was made (an older one belongs to an earlier sale that had the same id).
+        $entry = JournalEntry::withoutGlobalScopes()->where('store_id', $sale->store_id)->where('posting_key', self::saleKey($sale))->first();
+        if (! $entry) {
+            $legacy = JournalEntry::withoutGlobalScopes()->where('store_id', $sale->store_id)->where('posting_key', "sale:{$sale->id}")->first();
+            $entry = $legacy && $sale->created_at && $legacy->created_at && $legacy->created_at->gte($sale->created_at->copy()->subMinutes(2)) ? $legacy : null;
+        }
+        if ($entry && $entry->reversed_at === null) {
+            $this->ledger->reverse($entry->id, $actor, $reason);
+        }
 
         foreach ($sale->lines as $line) {
             app(\App\Modules\Catalogue\Services\BundleStock::class)->add($sale->store_id, $line->product_id, $line->quantity * $line->factor, $line->cost_total, $line->unit_id);

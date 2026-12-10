@@ -15,7 +15,7 @@ use Illuminate\Validation\Rule;
 
 class SaleController extends Controller
 {
-    private const WITH = ['customer:id,name,phone', 'warehouse:id,name', 'branch:id,name', 'creator:id,name'];
+    private const WITH = ['customer:id,name,phone,address', 'warehouse:id,name', 'branch:id,name', 'creator:id,name'];
 
     public function __construct(private AccessScope $access, private SaleService $service)
     {

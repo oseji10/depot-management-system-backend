@@ -106,6 +106,7 @@ class SaleService
                 'sold_at' => $soldAt, 'subtotal' => $subtotal, 'discount_total' => $subtotal - $total, 'total' => $total, 'deposit_total' => $deposit,
                 'amount_paid' => $paid, 'balance_due' => $due, 'note' => $data['note'] ?? null, 'created_by' => $actor->id,
             ]);
+            $this->dropLeftovers($sale);
 
             $cogs = 0;
 
@@ -114,7 +115,7 @@ class SaleService
 
                 $this->bundles->move($warehouse, $line['product_id'], StockStatus::SALEABLE, -$base, 'sale', [
                     'source' => $sale, 'reference' => $sale->number, 'user_id' => $actor->id,
-                    'idempotency_key' => "sale:{$sale->id}:{$line['product_id']}:{$line['unit_id']}:{$line['index']}",
+                    'idempotency_key' => "sale:{$sale->id}:{$sale->number}:{$line['product_id']}:{$line['unit_id']}:{$line['index']}",
                 ], $line['unit_id']);
 
                 $cost = $this->bundles->issue($storeId, $line['product_id'], $base, $line['unit_id']);
@@ -221,6 +222,20 @@ class SaleService
         }
 
         return null;
+    }
+
+    /**
+     * A sale that has just been made has no lines or payments yet. Any already filed under its id belong to an older sale
+     * that was removed from the database directly (its id was then given out again), and would otherwise show on this
+     * sale and its receipt. They are dropped.
+     */
+    private function dropLeftovers(Sale $sale): void
+    {
+        $lines = DB::table('sale_lines')->where('sale_id', $sale->id)->delete();
+        $payments = DB::table('sale_payments')->where('sale_id', $sale->id)->delete();
+        if ($lines || $payments) {
+            \Illuminate\Support\Facades\Log::warning("Sale {$sale->number} (id {$sale->id}) was given an id still used by {$lines} line(s) and {$payments} payment(s) of a removed sale. They were dropped. Run `php artisan sales:repair-reused-ids` to check the rest.");
+        }
     }
 
     /** Cancels a sale: the goods go back on the shelf and every journal is reversed. The sale stays on record, marked void. */

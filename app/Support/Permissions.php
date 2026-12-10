@@ -76,12 +76,9 @@ class Permissions
             'Owner' => $all,
             'Administrator' => $all,
             'Depot Manager' => array_values(array_diff($all, ['roles.manage', 'business.manage'])),
-            'Accountant' => [
-                'branches.view', 'rebates.calculate', 'rebates.approve', 'rebates.settle', 'accounts.view', 'accounts.manage', 'journals.create', 'journals.post', 'journals.reverse', 'periods.close', 'expenses.view', 'expenses.create', 'expenses.manage',
-                'expenses.approve', 'reports.view', 'rebates.view', 'customers.view', 'customers.manage', 'sales.view', 'sales.create', 'sales.refund', 'proformas.view', 'employees.view', 'payroll.view', 'payroll.manage', 'payroll.approve', 'payroll.pay', 'staff-charges.view', 'staff-charges.manage', 'staff-charges.approve', 'overtime.view', 'overtime.manage', 'overtime.approve', 'terminals.view', 'terminals.manage',
-                'products.view', 'pricing.view', 'inventory.view', 'purchasing.view', 'goods-receipts.view', 'trips.view', 'containers.view', 'targets.view',
-                'imprest.view', 'imprest.manage', 'fuel.view', 'fuel.manage', 'vehicles.view',
-            ],
+            // Accountants can do everything an administrator can. Leave their branches empty to give them every branch;
+            // tick branches on the Users page to keep one to those branches only.
+            'Accountant' => $all,
             'Inventory Officer' => [
                 'branches.view', 'warehouses.view', 'products.view', 'products.manage', 'pricing.view',
                 'inventory.view', 'inventory.adjust', 'inventory.transfer', 'inventory.count', 'containers.view', 'containers.manage',
