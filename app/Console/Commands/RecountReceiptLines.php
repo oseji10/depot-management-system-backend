@@ -26,7 +26,7 @@ use Illuminate\Support\Facades\DB;
  */
 class RecountReceiptLines extends Command
 {
-    protected $signature = 'receipts:recount {receipt : The receipt number, e.g. GRN-000004}
+    protected $signature = 'receipts:recount {receipt : The receipt number, e.g. GRN-000004 (or a stock adjustment such as the opening stock, ADJ-000001)}
         {--product= : Only this product (name or product code)}
         {--unit= : The variation the numbers were really in (default: the product\'s biggest)}
         {--store= : The store id, when several stores use the same receipt number}
@@ -36,6 +36,9 @@ class RecountReceiptLines extends Command
 
     public function handle(StockService $stock, InventoryCosting $costing): int
     {
+        if (str_starts_with(strtoupper((string) $this->argument('receipt')), 'ADJ-')) {
+            return $this->adjustment($stock, $costing);
+        }
         $receipt = GoodsReceipt::withoutGlobalScopes()->where('number', $this->argument('receipt'))
             ->when($this->option('store'), fn ($q, $s) => $q->where('store_id', $s))->get();
         if ($receipt->count() !== 1) {
@@ -133,6 +136,95 @@ class RecountReceiptLines extends Command
         }
 
         $this->info('Done. The receipt total and its journal are unchanged.');
+
+        return self::SUCCESS;
+    }
+
+    /**
+     * The same for an approved stock adjustment (e.g. opening stock imported from Bumpa): lines that added stock in single
+     * items when the numbers were crates or packs. The value stays; the quantity behind it is corrected.
+     */
+    private function adjustment(StockService $stock, InventoryCosting $costing): int
+    {
+        $adj = \App\Modules\Inventory\Models\StockAdjustment::withoutGlobalScopes()->where('number', $this->argument('receipt'))
+            ->when($this->option('store'), fn ($q, $s) => $q->where('store_id', $s))->get();
+        if ($adj->count() !== 1) {
+            $this->error($adj->isEmpty() ? 'No adjustment with that number.' : 'Several stores have an adjustment with that number. Add --store=ID.');
+
+            return self::FAILURE;
+        }
+        $adj = $adj->first();
+        if ($adj->status !== 'approved' || $adj->kind === 'reclassify') {
+            $this->error("{$adj->number} is {$adj->status}".($adj->kind === 'reclassify' ? ' (a move between conditions)' : '').'. Only approved adjustments that added stock can be recounted; a pending one can be edited instead.');
+
+            return self::FAILURE;
+        }
+        if (! $this->option('product')) {
+            $this->error('Name the product with --product="…": an adjustment can hold many products, and only you know which were typed in crates or packs.');
+
+            return self::FAILURE;
+        }
+
+        $lines = DB::table('stock_adjustment_lines as l')->join('products as p', 'p.id', '=', 'l.product_id')
+            ->where('l.adjustment_id', $adj->id)->where('l.quantity', '>', 0)
+            ->where(fn ($w) => $w->where('p.name', $this->option('product'))->orWhere('p.sku', $this->option('product')))
+            ->get(['l.*', 'p.name as product_name']);
+        if ($lines->isEmpty()) {
+            $this->error('That product has no line on '.$adj->number.' that added stock.');
+
+            return self::FAILURE;
+        }
+
+        $plan = [];
+        foreach ($lines as $l) {
+            $units = DB::table('product_units as pu')->join('units as u', 'u.id', '=', 'pu.unit_id')
+                ->where('pu.product_id', $l->product_id)->where('pu.is_active', true)->where('pu.is_group', false)->where('pu.is_base', false)
+                ->orderByDesc('pu.factor')->get(['pu.unit_id', 'pu.factor', 'u.name']);
+            $to = $this->option('unit') ? $units->first(fn ($u) => mb_strtolower($u->name) === mb_strtolower($this->option('unit'))) : $units->first();
+            if (! $to) {
+                $this->warn("{$l->product_name}: has no variation".($this->option('unit') ? " called \"{$this->option('unit')}\"" : '').' to count it in. Add its variations first.');
+                continue;
+            }
+            if (DB::table('stock_movements')->where('store_id', $adj->store_id)->where('idempotency_key', "adj:{$adj->id}:{$l->id}:move:recount")->exists()) {
+                $this->line("{$l->product_name}: already corrected.");
+                continue;
+            }
+            $plan[] = ['line' => $l, 'to' => $to, 'extra' => (int) $l->quantity * ((int) $to->factor - 1)];
+        }
+        if ($plan === []) {
+            return self::SUCCESS;
+        }
+
+        $this->table(['Product', 'Line', 'Will be', 'Stock added (single items)'], array_map(fn ($p) => [
+            $p['line']->product_name, number_format((int) $p['line']->quantity).' single items ('.$p['line']->status.')', number_format((int) $p['line']->quantity)." {$p['to']->name}", number_format($p['extra']),
+        ], $plan));
+
+        if (! $this->option('fix')) {
+            $this->warn('Nothing changed. Run again with --fix to correct these lines.');
+
+            return self::SUCCESS;
+        }
+
+        $warehouse = Warehouse::withoutGlobalScopes()->findOrFail($adj->warehouse_id);
+        $type = $adj->reason === 'opening_balance' ? 'opening' : $adj->kind;
+        foreach ($plan as $p) {
+            $l = $p['line'];
+            $f = (int) $p['to']->factor;
+            DB::transaction(function () use ($stock, $costing, $adj, $warehouse, $type, $l, $f, $p) {
+                $stock->move($warehouse, (int) $l->product_id, $l->status, $p['extra'], $type, [
+                    'source' => $adj, 'reference' => $adj->number, 'note' => "Correction: counted in single items, really {$p['to']->name}s",
+                    'idempotency_key' => "adj:{$adj->id}:{$l->id}:move:recount",
+                ]);
+                if ($l->status === StockStatus::SALEABLE) {
+                    $costing->add($adj->store_id, (int) $l->product_id, $p['extra'], 0);
+                }
+                DB::table('stock_adjustment_lines')->where('id', $l->id)->update([
+                    'quantity' => (int) $l->quantity * $f, 'unit_cost' => $l->unit_cost !== null ? round((float) $l->unit_cost / $f, 4) : null,
+                ]);
+            });
+            $this->info("{$l->product_name}: now {$l->quantity} {$p['to']->name} on {$adj->number}.");
+        }
+        $this->info('Done. The value of the adjustment and its journal are unchanged.');
 
         return self::SUCCESS;
     }
