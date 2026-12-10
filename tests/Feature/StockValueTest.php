@@ -43,5 +43,15 @@ class StockValueTest extends TestCase
         $this->assertSame(100 * 600000, $sum['inventory_value']); // ₦600,000 from the cost price (nothing received yet)
         $this->assertSame('RGB Fanta 50cl', $sum['breakdown'][0]['name']);
         $this->assertSame(0, $sum['in_stock_without_price']);
+
+        // Analytics shows the same stock value, whole days, and pack sizes as the ways things are sold (no hidden Pcs).
+        $a = $this->getJson('/api/v1/analytics?from=2026-11-01&to=2026-11-30')->assertOk()->json();
+        $this->assertSame(30, $a['range']['days']);
+        $this->assertSame('2026-10-02', $a['previous']['from']);
+        $this->assertSame($sum['inventory_value'], $a['catalogue']['stock_value']);
+        $this->assertSame($sum['retail_value'], $a['catalogue']['retail_value']);
+        $this->assertSame(2, $a['catalogue']['pack_sizes']); // Half crate, Full crate
+        $this->assertSame(1, $a['catalogue']['in_stock']);
+        $this->assertSame('100 Full crates', $a['catalogue']['slow_movers'][0]['stock']);
     }
 }

@@ -39,7 +39,8 @@ class AnalyticsController extends Controller
         $to = Carbon::parse($data['to'])->endOfDay();
         abort_if($from->diffInDays($to) > 800, 422, 'Pick a range of at most about two years.');
 
-        $days = $from->diffInDays($to) + 1;
+        // Whole calendar days (Carbon 3 counts 00:00 to 23:59:59 as 0.99999 of a day).
+        $days = (int) $from->copy()->startOfDay()->diffInDays($to->copy()->startOfDay()) + 1;
         $prevTo = $from->copy()->subSecond();
         $prevFrom = $prevTo->copy()->subDays($days - 1)->startOfDay();
         $branch = $data['branch_id'] ?? null;
@@ -65,6 +66,9 @@ class AnalyticsController extends Controller
             'basket' => $this->basket($cur['sales']),
             'receivables' => $this->receivables($branch),
             'missing_cost' => $this->missingCost($cur['sales']),
+            // Items sold with no cost recorded: their whole price counts as profit, so profit is overstated by that much.
+            'cost_gaps' => ['lines' => $cur['lines']->filter(fn ($l) => (int) $l->cost_total <= 0)->count(),
+                'sales_value' => (int) $cur['lines']->filter(fn ($l) => (int) $l->cost_total <= 0)->sum('line_total')],
             'transactions' => $this->transactions($from, $to, $branch),
             'catalogue' => $this->catalogue($cur, $branch),
             'discounts' => $this->discounts($cur, $from, $to),
@@ -85,7 +89,7 @@ class AnalyticsController extends Controller
             ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['branch_id', 'category_id', 'expense_date', 'amount']);
 
         $returns = SaleReturn::query()->whereBetween('returned_at', [$from, $to])
-            ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['total', 'returned_at']);
+            ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['total', 'cogs_back', 'returned_at']);
 
         $lines = $sales->isEmpty() ? collect() : SaleLine::query()->whereIn('sale_id', $sales->pluck('id'))->get(['sale_id', 'product_id', 'quantity', 'factor', 'list_price', 'unit_price', 'line_total', 'cost_total']);
         $newCustomers = Customer::whereBetween('created_at', [$from, $to])->get(['created_at']);
@@ -95,6 +99,10 @@ class AnalyticsController extends Controller
         $revenue = (int) $sales->sum('total');
         $cogs = (int) $sales->sum('cogs_total');
         $count = $sales->count();
+        // Goods brought back in the period take their price off sales and their cost off cost of goods, as in the books.
+        $returned = (int) $returns->sum('total');
+        $costBack = (int) $returns->sum('cogs_back');
+        $gross = ($revenue - $returned) - ($cogs - $costBack);
 
         return [
             'sales' => $sales, 'payments' => $payments, 'expenses' => $expenses, 'returns' => $returns, 'lines' => $lines, 'new_customers' => $newCustomers,
@@ -105,11 +113,12 @@ class AnalyticsController extends Controller
                 'discount' => (int) $sales->sum('discount_total'),
                 'collected' => (int) $payments->sum('amount'),
                 'owed' => (int) $sales->sum('balance_due'),
-                'cogs' => $cogs,
-                'gross_profit' => $revenue - $cogs,
+                'cogs' => $cogs - $costBack,
+                'net_sales' => $revenue - $returned,
+                'gross_profit' => $gross,
                 'expenses' => (int) $expenses->sum('amount'),
-                'net_profit' => $revenue - $cogs - (int) $expenses->sum('amount'),
-                'returns' => (int) $returns->sum('total'),
+                'net_profit' => $gross - (int) $expenses->sum('amount'),
+                'returns' => $returned,
                 'return_count' => $returns->count(),
                 'customers' => $buyerCount,
                 'units' => (int) $lines->sum('quantity'), // as sold (2 Larges = 2), never pieces
@@ -161,7 +170,7 @@ class AnalyticsController extends Controller
         }
         foreach ($p['returns'] as $r) {
             $k = $this->bucket($r->returned_at, $granularity);
-            if (isset($keys[$k])) { $keys[$k]['returns'] += $r->total; }
+            if (isset($keys[$k])) { $keys[$k]['returns'] += $r->total; $keys[$k]['gross_profit'] -= $r->total - (int) $r->cogs_back; }
         }
 
         foreach ($keys as &$row) {
@@ -300,14 +309,10 @@ class AnalyticsController extends Controller
             ->when($branch, fn ($q) => $q->whereHas('warehouse', fn ($w) => $w->where('branch_id', $branch)))
             ->get(['product_id', 'quantity'])->groupBy('product_id')->map(fn ($g) => (int) $g->sum('quantity'));
 
-        // Cost per bottle/can estimated from what past sales recorded, since stock itself carries no cost.
-        $cost = SaleLine::query()->where('cost_total', '>', 0)->get(['product_id', 'quantity', 'factor', 'cost_total'])->groupBy('product_id')
-            ->map(function ($g) { $u = $g->sum(fn ($l) => $l->quantity * $l->factor); return $u > 0 ? $g->sum('cost_total') / $u : 0; });
-
-        $value = 0; $valued = 0;
-        foreach ($stock as $pid => $qty) {
-            if ($qty > 0 && ($cost[$pid] ?? 0) > 0) { $value += $qty * $cost[$pid]; $valued++; }
-        }
+        // What the stock is worth, the same way as on the Products page (average cost of what was received, else the cost
+        // price; selling price of the ways each product is sold), for the stock in view (all branches, or the chosen one).
+        $withUnits = Product::query()->where('is_active', true)->with(['units' => fn ($q) => $q->where('is_active', true), 'units.unit:id,name'])->get();
+        $valuation = app(\App\Modules\Catalogue\Services\StockValuation::class)->value($withUnits, $stock, app(\App\Support\Tenancy\AccessScope::class)->requireStoreId());
 
         $soldUnits = $cur['lines']->groupBy('product_id')->map(fn ($g) => (int) $g->sum('quantity'));
         $catNames = ProductCategory::pluck('name', 'id');
@@ -316,20 +321,32 @@ class AnalyticsController extends Controller
             'units' => (int) $g->sum(fn ($p) => $soldUnits[$p->id] ?? 0),
         ])->filter(fn ($c) => $c['units'] > 0)->sortByDesc('units')->values()->take(8)->all();
 
-        $out = $products->filter(fn ($p) => ($stock[$p->id] ?? 0) <= 0);
-        $slow = $products->filter(fn ($p) => ($stock[$p->id] ?? 0) > 0 && ! isset($soldUnits[$p->id]))
-            ->map(fn ($p) => ['id' => $p->id, 'name' => $p->name, 'stock' => $stock[$p->id]])->sortByDesc('stock')->values()->take(10)->all();
+        // Bundles use their products' stock, so they are never "out of stock" themselves.
+        $out = $withUnits->filter(fn ($p) => ! $p->is_bundle && ($stock[$p->id] ?? 0) <= 0);
+        // Slow movers: in stock, not sold in the period. Their stock is written the way it is sold ("20 Full crates"), and
+        // ranked by what it is worth at cost (stock of different products cannot be compared in pieces).
+        $worth = collect($valuation['rows'])->keyBy('id');
+        $slow = $withUnits->filter(fn ($p) => ($stock[$p->id] ?? 0) > 0 && ! isset($soldUnits[$p->id]))
+            ->map(fn ($p) => ['id' => $p->id, 'name' => $p->name, 'stock' => \App\Support\Qty::text($p, (int) $stock[$p->id]),
+                'value' => (int) ($worth[$p->id]['inventory'] ?? 0) ?: (int) ($worth[$p->id]['retail'] ?? 0)])
+            ->sortByDesc('value')->values()->take(10)->all();
 
         return [
             'total_products' => $products->count(),
-            'stock_units' => (int) $stock->sum(),
-            'in_stock' => $stock->filter(fn ($q) => $q > 0)->count(),
-            'stock_value' => (int) round($value),
-            'stock_value_products' => $valued,
+            // (Stock of different products is not added up in pieces; see in_stock and stock_value.)
+            'in_stock' => $withUnits->filter(fn ($p) => ! $p->is_bundle && ($stock[$p->id] ?? 0) > 0)->count(),
+            'stock_value' => $valuation['inventory'],
+            'stock_value_products' => count($valuation['rows']) - $valuation['without_cost'],
+            'stock_without_cost' => $valuation['without_cost'],
+            'retail_value' => $valuation['retail'],
             'out_of_stock' => $out->count(),
             'out_of_stock_names' => $out->pluck('name')->take(10)->values()->all(),
-            'categories' => ProductCategory::count(),
-            'pack_sizes' => ProductUnit::count(),
+            // Categories that hold at least one active product.
+            'categories' => $products->pluck('category_id')->filter()->unique()->count(),
+            // The ways products are sold (Full crate, Half crate, Pack…): distinct variation names in use on active
+            // products, not counting hidden counting units or switched-off variations.
+            'pack_sizes' => $withUnits->flatMap(fn ($p) => $p->units->filter(fn ($u) => ! ($u->is_group ?? false) && $p->sells($u))->map(fn ($u) => mb_strtolower((string) $u->unit?->name)))
+                ->filter(fn ($n) => $n !== '' && ! \App\Support\Qty::isPiece($n))->unique()->count(),
             'top_categories' => $byCat,
             'slow_movers' => $slow,
         ];

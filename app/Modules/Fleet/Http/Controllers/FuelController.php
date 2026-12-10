@@ -159,7 +159,7 @@ class FuelController extends Controller
             $to = now()->endOfDay();
             // 1 month = the last 30 days or so (same day last month to today); longer periods start on the 1st.
             $from = $n === 1 ? now()->subMonthNoOverflow()->addDay()->startOfDay() : now()->startOfMonth()->subMonths($n - 1);
-            $days = $from->diffInDays($to) + 1;
+            $days = (int) $from->copy()->startOfDay()->diffInDays($to->copy()->startOfDay()) + 1;
             $prevTo = $from->copy()->subDay()->endOfDay();
             $prevFrom = $n === 1 ? $prevTo->copy()->subDays((int) $days - 1)->startOfDay() : $from->copy()->subMonths($n);
             $byDay = $n === 1;

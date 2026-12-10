@@ -654,58 +654,12 @@ class ProductController extends Controller
     {
         $stock = StockBalance::query()->where('status', 'saleable')->groupBy('product_id')->selectRaw('product_id, SUM(quantity) AS qty')->pluck('qty', 'product_id');
         $products = Product::with(['units' => fn ($q) => $q->where('is_active', true), 'units.unit:id,name'])->where('is_active', true)->get();
-        $prices = app(\App\Modules\Catalogue\Services\PriceResolver::class)->effective()->keyBy('product_unit_id');
-        $storeId = $this->access->requireStoreId();
-        $costs = DB::table('product_costs')->where('store_id', $storeId)->get(['product_id', 'value', 'quantity'])->keyBy('product_id');
-
-        // Value per single item (kobo), from the ways the product is really sold now: the single item's own amount when the
-        // single item is sold, else the cheapest per item of its packs (never overstated). An amount left on a way it is
-        // no longer sold (e.g. a crate price on the hidden single bottle, from an old upload) must not count: it would
-        // value every bottle at a crate's price.
-        $perItem = function (Product $p, callable $amount): ?float {
-            $best = null;
-            foreach ($p->units as $u) {
-                if (($u->is_group ?? false) || ! $p->sells($u)) {
-                    continue;
-                }
-                $a = $amount($u);
-                if ($a !== null && $a > 0) {
-                    $each = $a / max(1, (int) $u->factor);
-                    if ($u->is_base) {
-                        return $each;
-                    }
-                    $best = $best === null ? $each : min($best, $each);
-                }
-            }
-
-            return $best;
-        };
-
-        $retail = 0;
-        $inventory = 0;
-        $rows = [];
-        $noPrice = 0;
-        $noCost = 0;
-        foreach ($products as $p) {
-            $qty = (int) ($stock[$p->id] ?? 0);
-            if ($qty <= 0 || $p->is_bundle) {
-                continue;
-            }
-            $sell = $perItem($p, fn ($u) => isset($prices[$u->id]) ? \App\Support\Money::kobo($prices[$u->id]['price']) : null);
-            $c = $costs[$p->id] ?? null;
-            // What the stock cost: its average cost from deliveries, else the cost price set on the product.
-            $cost = $c && $c->quantity > 0 && $c->value > 0 ? $c->value / $c->quantity
-                : $perItem($p, fn ($u) => $u->cost_price !== null ? \App\Support\Money::kobo($u->cost_price) : null);
-
-            $r = $sell !== null ? (int) round($qty * $sell) : 0;
-            $i = $cost !== null ? (int) round($qty * $cost) : 0;
-            $retail += $r;
-            $inventory += $i;
-            $noPrice += $sell === null ? 1 : 0;
-            $noCost += $cost === null ? 1 : 0;
-            $rows[] = ['id' => $p->id, 'name' => $p->name, 'stock' => \App\Support\Qty::text($p, $qty), 'retail' => $r, 'inventory' => $i,
-                'has_price' => $sell !== null, 'has_cost' => $cost !== null];
-        }
+        $v = app(\App\Modules\Catalogue\Services\StockValuation::class)->value($products, $stock, $this->access->requireStoreId());
+        $retail = $v['retail'];
+        $inventory = $v['inventory'];
+        $rows = $v['rows'];
+        $noPrice = $v['without_price'];
+        $noCost = $v['without_cost'];
 
         // Counted the way they were sold (2 Larges = 2), never in pieces.
         $sold = (int) \App\Modules\Sales\Models\Sale::query()->where('sales.status', 'completed')->join('sale_lines', 'sale_lines.sale_id', '=', 'sales.id')
@@ -713,7 +667,7 @@ class ProductController extends Controller
         $out = $products->filter(fn ($p) => ! $p->is_bundle && (int) ($stock[$p->id] ?? 0) <= 0)->count();
 
         // Every product in stock with what it adds to each total, biggest first, so the totals can be checked line by line.
-        $breakdown = collect($rows)->sortByDesc('retail')->values();
+        $breakdown = $rows;
 
         return response()->json([
             'retail_value' => $retail, 'inventory_value' => $inventory, 'units_sold' => $sold, 'out_of_stock' => $out, 'products' => $products->count(),
