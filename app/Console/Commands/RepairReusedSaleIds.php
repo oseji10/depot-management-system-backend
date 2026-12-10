@@ -61,8 +61,13 @@ class RepairReusedSaleIds extends Command
             ->filter(fn ($r) => $isOld($r->sale_id, $r->created_at));
         $affected = $oldLines->pluck('sale_id')->merge($oldPayments->pluck('sale_id'))->unique()->filter(fn ($id) => isset($sales[$id]))->values();
 
-        $this->info(sprintf('%d sale(s) carry lines or payments of a removed sale: %d line(s), %d payment(s).%s',
-            $affected->count(), $oldLines->count(), $oldPayments->count(), $oldReturns->count() ? " Also {$oldReturns->count()} return(s) filed under reused ids (left as they are)." : ''));
+        // Only the old rows sitting under a sale that exists now show anywhere; the rest (whose sale is gone and whose id
+        // has not been given out again) are left alone: moving the next sale id past them (step 5) keeps them out of the way.
+        $shownLines = $oldLines->filter(fn ($l) => isset($sales[$l->sale_id]));
+        $shownPayments = $oldPayments->filter(fn ($p) => isset($sales[$p->sale_id]));
+        $this->info(sprintf('%d sale(s) carry lines or payments of a removed sale: %d line(s), %d payment(s). (%d line(s) and %d payment(s) of removed sales are left over in all; only these show.)%s',
+            $affected->count(), $shownLines->count(), $shownPayments->count(), $oldLines->count(), $oldPayments->count(),
+            $oldReturns->count() ? " Also {$oldReturns->count()} return(s) filed under reused ids (left as they are)." : ''));
         if ($affected->isNotEmpty()) {
             $this->table(['Sale', 'Status', 'Old lines', 'Old payments'], $affected->map(fn ($id) => [
                 $sales[$id]->number, $sales[$id]->status, $oldLines->where('sale_id', $id)->count(), $oldPayments->where('sale_id', $id)->count(),
@@ -128,7 +133,16 @@ class RepairReusedSaleIds extends Command
 
         $problems = [];
 
+        // First of all, so the problem cannot grow while the rest runs.
+        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
+            DB::statement('ALTER TABLE sales AUTO_INCREMENT = '.($highest + 1));
+            $this->info('The next sale will get id '.($highest + 1).' or higher.');
+        }
+
         foreach ($wrongVoids as $m) {
+            if (DB::table('stock_movements')->where('store_id', $m->store_id)->where('idempotency_key', "repair:void:{$m->id}")->exists()) {
+                continue; // taken back on an earlier run
+            }
             $warehouse = Warehouse::withoutGlobalScopes()->find($m->warehouse_id);
             $have = (int) DB::table('stock_balances')->where(['warehouse_id' => $m->warehouse_id, 'product_id' => $m->product_id, 'status' => $m->status])->value('quantity');
             $take = min((int) $m->quantity, max(0, $have));
@@ -158,19 +172,29 @@ class RepairReusedSaleIds extends Command
             $this->attempt($problems, fn () => $posting->sale($sale, $actor), "posting the journal of {$sale->number}");
         }
 
-        DB::transaction(function () use ($oldLines, $oldPayments) {
-            foreach ($oldLines->keys()->chunk(500) as $ids) {
-                DB::table('sale_lines')->whereIn('id', $ids)->delete();
+        // Some old lines are named by returns of the removed sales (test returns), which would block removing them. Those
+        // returns belong to sales that no longer exist, so the check is set aside for this one removal.
+        $referenced = DB::table('sale_return_lines')->whereIn('sale_line_id', $shownLines->keys())->count();
+        $mysql = in_array(DB::getDriverName(), ['mysql', 'mariadb'], true);
+        try {
+            if ($referenced && $mysql) {
+                DB::statement('SET FOREIGN_KEY_CHECKS=0');
             }
-            foreach ($oldPayments->pluck('id')->chunk(500) as $ids) {
-                DB::table('sale_payments')->whereIn('id', $ids)->delete();
+            DB::transaction(function () use ($shownLines, $shownPayments) {
+                foreach ($shownLines->keys()->chunk(500) as $ids) {
+                    DB::table('sale_lines')->whereIn('id', $ids)->delete();
+                }
+                foreach ($shownPayments->pluck('id')->chunk(500) as $ids) {
+                    DB::table('sale_payments')->whereIn('id', $ids)->delete();
+                }
+            });
+            $this->info("Removed {$shownLines->count()} old line(s) and {$shownPayments->count()} old payment(s) from under new sales.".($referenced ? " ({$referenced} of them were named by returns of removed sales.)" : ''));
+        } catch (\Throwable $e) {
+            $problems[] = 'Could not remove the old lines and payments: '.$e->getMessage();
+        } finally {
+            if ($referenced && $mysql) {
+                DB::statement('SET FOREIGN_KEY_CHECKS=1');
             }
-        });
-        $this->info("Removed {$oldLines->count()} old line(s) and {$oldPayments->count()} old payment(s) from under new sales.");
-
-        if (in_array(DB::getDriverName(), ['mysql', 'mariadb'], true)) {
-            DB::statement('ALTER TABLE sales AUTO_INCREMENT = '.($highest + 1));
-            $this->info('The next sale will get id '.($highest + 1).' or higher.');
         }
 
         foreach ($problems as $p) {
