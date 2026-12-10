@@ -35,4 +35,11 @@ return [
         ],
     ],
 
+    // Push notifications to the van salesman app go through Expo's push service (which hands them to Firebase).
+    // The access token is optional: set it only if "Enhanced security for push" is switched on in the Expo project.
+    'expo' => [
+        'push_url' => env('EXPO_PUSH_URL', 'https://exp.host/--/api/v2/push/send'),
+        'access_token' => env('EXPO_ACCESS_TOKEN'),
+    ],
+
 ];

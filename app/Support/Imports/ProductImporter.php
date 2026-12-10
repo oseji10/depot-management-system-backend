@@ -97,7 +97,8 @@ class ProductImporter
 
     /**
      * The product's variations: the type's sub-variations with their quantities (the row's Sub-variations column can change
-     * them). Stock is counted in the smallest; each other one must be a whole number of it.
+     * them). Stock is counted in the smallest when each other one is a whole number of it; otherwise (e.g. 4, 6, 12 and 24
+     * bottles) in single items (Pcs), which are not sold on their own (`singles`).
      *
      * @return array{base: array{unit_id: int, quantity: ?int}, others: list<array{unit_id: int, factor: int, quantity: int}>}
      */
@@ -126,10 +127,16 @@ class ProductImporter
         usort($items, fn ($a, $b) => $a['quantity'] <=> $b['quantity']);
         $min = $items[0]['quantity'];
         $others = [];
-        foreach (array_slice($items, 1) as $it) {
-            if ($it['quantity'] === $min || $it['quantity'] % $min !== 0) {
-                throw new \RuntimeException("{$it['name']} ({$it['quantity']}) must be a whole number of {$items[0]['name']} ({$min}).");
+        foreach (array_slice($items, 1) as $i => $it) {
+            if ($it['quantity'] === $items[$i]['quantity']) {
+                throw new \RuntimeException("{$it['name']} and {$items[$i]['name']} have the same quantity ({$it['quantity']}). Give each variation a different one.");
             }
+        }
+        if (collect($items)->contains(fn ($it) => $it['quantity'] % $min !== 0)) {
+            return ['singles' => true, 'base' => ['unit_id' => UnitNames::find($this->storeId, 'Pcs'), 'quantity' => 1],
+                'others' => array_map(fn ($it) => ['unit_id' => UnitNames::find($this->storeId, $it['name']), 'factor' => (int) $it['quantity'], 'quantity' => (int) $it['quantity']], $items)];
+        }
+        foreach (array_slice($items, 1) as $it) {
             $others[] = ['unit_id' => UnitNames::find($this->storeId, $it['name']), 'factor' => intdiv($it['quantity'], $min), 'quantity' => $it['quantity']];
         }
 
@@ -317,7 +324,7 @@ class ProductImporter
                         'store_id' => $this->storeId, 'sku' => $sku, 'name' => $name, 'packaging' => $packaging->code, 'is_returnable' => (bool) $packaging->is_returnable,
                         'size_label' => preg_match('/(\d+(?:\.\d+)?)\s?(cl|ml|l)\b/i', $name, $m) ? mb_strtolower($m[1].$m[2]) : null,
                         'category_id' => $this->categoryFor($row), 'base_unit_id' => $unitId, 'is_active' => true,
-                        'sells_single' => in_array('single', $modes, true), 'sells_variations' => in_array('variations', $modes, true), 'sells_group' => in_array('group', $modes, true),
+                        'sells_single' => in_array('single', $modes, true) && ! ($plan['singles'] ?? false), 'sells_variations' => in_array('variations', $modes, true), 'sells_group' => in_array('group', $modes, true),
                         'variation_type_id' => $type?->id,
                     ]);
 

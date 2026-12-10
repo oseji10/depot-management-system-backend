@@ -109,7 +109,7 @@ class ProductController extends Controller
             $product = Product::create([
                 // Sent by the product form; an older caller that does not send them gets what it describes.
                 'sells_single' => true, 'sells_variations' => ! empty($data['units']), 'sells_group' => false,
-                ...collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity', 'group_name', 'prices'])->all(),
+                ...collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity', 'group_name', 'prices', 'count_in_singles'])->all(),
                 ...(($data['is_bundle'] ?? false) ? ['sells_single' => false, 'sells_variations' => false, 'sells_group' => true] : []),
                 'store_id' => $storeId,
             ]);
@@ -179,7 +179,23 @@ class ProductController extends Controller
         unset($data['base_unit_id'], $data['is_bundle']); // a product cannot turn into a bundle or back once made
 
         $canCost = (bool) $request->user()?->can('pricing.view');
-        DB::transaction(function () use ($product, &$data, $newBase, $canCost) {
+        DB::transaction(function () use ($product, &$data, &$newBase, $canCost) {
+            // Variations of any sizes: move the product to counting in single items first (its stock and history are
+            // converted so nothing changes in value). Its old smallest variation stays, as a variation of that many items.
+            if (($data['count_in_singles'] ?? false) && $newBase !== null && $newBase !== (int) $product->base_unit_id) {
+                $oldBase = ProductUnit::where('product_id', $product->id)->where('is_base', true)->first();
+                $sent = collect($data['units'] ?? [])->first(fn ($u) => (int) $u['unit_id'] === (int) $product->base_unit_id);
+                $size = (int) ($sent['quantity'] ?? 0) ?: (int) ($oldBase?->quantity ?: 0);
+                if ($size < 1) {
+                    if ($this->hasHistory($product->id)) {
+                        throw ValidationException::withMessages(['units' => 'Enter how many single items are in '.($oldBase?->unit?->name ?? 'each variation').'.']);
+                    }
+                    $size = 1;
+                }
+                app(\App\Modules\Catalogue\Services\CountInSingles::class)->apply($product, $size, $newBase);
+                $product->refresh();
+            }
+
             if ($newBase !== null && $newBase !== (int) $product->base_unit_id) {
                 // Stock is counted in the smallest variation. Swapping it for one of a different size would change what
                 // every stock number means, so it is only allowed before the product has any stock or sales.
@@ -199,11 +215,22 @@ class ProductController extends Controller
                             continue; // the same size as the counting unit: nothing to add
                         }
                         if ($r['quantity'] < $oldQty || $r['quantity'] % $oldQty !== 0) {
-                            $name = \App\Modules\Catalogue\Models\Unit::find($r['unit_id'])?->name ?? 'A variation';
-                            throw ValidationException::withMessages(['units' => "{$product->name} counts its stock in {$old} ({$oldQty}). {$name} ({$r['quantity']}) must be a whole number of {$old}s, e.g. ".($oldQty * 6).'.']);
+                            // Not a whole number of the counting unit (e.g. Six bottles when stock is counted in Four
+                            // bottles): count in single items instead, so any sizes work. Stock and history are converted.
+                            $single = \App\Modules\Catalogue\Services\UnitNames::find($product->store_id, 'Pcs');
+                            app(\App\Modules\Catalogue\Services\CountInSingles::class)->apply($product, $oldQty, $single);
+                            $product->refresh();
+                            $data['units'] = array_values(array_map(fn ($x) => ['unit_id' => (int) $x['unit_id'], 'factor' => (int) $x['quantity'], 'quantity' => (int) $x['quantity'], 'barcode' => $x['barcode']],
+                                array_filter($rows, fn ($x) => (int) $x['quantity'] > 0 && (int) $x['unit_id'] !== $single)));
+                            $data['base_quantity'] = 1;
+                            $data['barcode'] = null;
+                            $data['sells_single'] = false;
+                            $units = null;
+                            break;
                         }
                         $units[] = ['unit_id' => $r['unit_id'], 'factor' => intdiv($r['quantity'], $oldQty), 'quantity' => $r['quantity'], 'barcode' => $r['barcode']];
                     }
+                    if ($units !== null) {
                     $data['units'] = $units;
                     $data['base_quantity'] = $oldQty;
                     $data['barcode'] = $oldBase?->barcode;
@@ -211,6 +238,7 @@ class ProductController extends Controller
                     $chosen = collect($rows)->contains(fn ($r) => (int) $r['unit_id'] === (int) $product->base_unit_id);
                     if (! $chosen && ($data['sells_variations'] ?? $product->sells_variations)) {
                         $data['sells_single'] = false;
+                    }
                     }
                 } elseif (ProductUnit::where('product_id', $product->id)->where('unit_id', $newBase)->where('is_base', false)->exists()) {
                     // The smallest variation was removed and the next one up (already a variation) becomes the smallest.
@@ -227,7 +255,7 @@ class ProductController extends Controller
                 // An older bundle product has no stock of its own: it is only ever sold as its bundle.
                 unset($data['sells_single'], $data['sells_variations'], $data['sells_group']);
             }
-            $product->update(collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity', 'group_name', 'prices'])->all());
+            $product->update(collect($data)->except(['units', 'barcode', 'bundle_items', 'base_quantity', 'group_name', 'prices', 'count_in_singles'])->all());
 
             if ($product->is_bundle && array_key_exists('bundle_items', $data)) {
                 $this->syncBundle($product, $data['bundle_items']);
@@ -693,7 +721,7 @@ class ProductController extends Controller
         }
         [$data['sells_single'], $data['sells_variations'], $data['sells_group']] = match ($kind) {
             'regular' => [true, false, false],
-            'variation' => [true, true, false],
+            'variation' => [! ($data['count_in_singles'] ?? false), true, false],
             'group' => [false, false, true],
         };
     }
@@ -965,6 +993,9 @@ class ProductController extends Controller
             'units.*.factor' => ['required', 'integer', 'min:2', 'max:100000'],
             'units.*.quantity' => ['nullable', 'integer', 'min:1', 'max:100000'],
             'base_quantity' => ['nullable', 'integer', 'min:1', 'max:100000'],
+            // The form sends this when its variations are not all whole numbers of the smallest (e.g. 4, 6, 12 and 24
+            // bottles): stock is then counted in single items, which are not sold on their own.
+            'count_in_singles' => ['sometimes', 'boolean'],
             'units.*.barcode' => ['nullable', 'string', 'max:64'],
             'is_bundle' => ['sometimes', 'boolean'],
             'bundle_items' => ['sometimes', 'array', 'max:20'],

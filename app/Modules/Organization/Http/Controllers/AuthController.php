@@ -76,7 +76,8 @@ class AuthController extends Controller
     private function session(User $user, string $device = 'web'): array
     {
         return [
-            'token' => $user->createToken($device, ['*'], now()->addDays(7))->plainTextToken,
+            // The van salesman phone app stays signed in for 30 days; the website for 7.
+            'token' => $user->createToken($device, ['*'], now()->addDays(str_starts_with($device, 'van-app') ? 30 : 7))->plainTextToken,
             ...$this->payload($user),
         ];
     }

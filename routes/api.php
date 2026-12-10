@@ -66,6 +66,10 @@ Route::prefix('v1')->group(function () {
     Route::get('s/{token}', [\App\Modules\Organization\Http\Controllers\SharedDocumentController::class, 'show'])
         ->where('token', '[A-Za-z0-9]{40}')->middleware('throttle:60,1')->name('shared-document');
 
+    // The van salesman app's share link: counts the download and hands over the APK. Public, opened on the phone.
+    Route::get('app/download/{slug}', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'download'])
+        ->where('slug', '[A-Za-z0-9\-]+')->middleware('throttle:30,1')->name('app.download');
+
     // Authenticated + tenant resolved
     Route::post('paystack/webhook', [\App\Modules\Organization\Http\Controllers\SubscriptionController::class, 'webhook']);
 
@@ -386,6 +390,18 @@ Route::prefix('v1')->group(function () {
         Route::post('trips/{id}/check-in', [TripController::class, 'checkIn'])->middleware('can:trips.manage');
 
         // Offline: a salesperson's phone downloads the day's data, then sends back what it queued
+        // Van salesman mobile app: managers share it and send notifications; the app registers its phone and reads them.
+        Route::get('mobile-app', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'overview'])->middleware('can:trips.manage');
+        Route::post('mobile-app/releases', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'storeRelease'])->middleware('can:trips.manage');
+        Route::post('mobile-app/releases/{id}/current', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'makeCurrent'])->middleware('can:trips.manage');
+        Route::delete('mobile-app/releases/{id}', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'destroyRelease'])->middleware('can:trips.manage');
+        Route::post('mobile-app/notifications', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'notify'])->middleware(['can:trips.manage', 'throttle:20,1']);
+        Route::get('mobile-app/notifications/{id}', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'notification'])->middleware('can:trips.manage');
+        Route::post('app/devices', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'registerDevice'])->middleware('throttle:30,1');
+        Route::get('app/notifications', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'mine']);
+        Route::post('app/notifications/read-all', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'readAll']);
+        Route::post('app/notifications/{id}/read', [\App\Modules\FieldSales\Http\Controllers\MobileAppController::class, 'read']);
+
         Route::get('field/bootstrap', [FieldSyncController::class, 'bootstrap'])->middleware('can:sales.create');
         Route::get('targets', [TargetController::class, 'index'])->middleware('can:targets.view');
         Route::post('targets', [TargetController::class, 'store'])->middleware('can:targets.manage');
