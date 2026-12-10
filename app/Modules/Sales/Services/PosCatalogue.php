@@ -89,7 +89,7 @@ class PosCatalogue
         $default = \App\Modules\Catalogue\Models\PriceList::where('is_default', true)->first();
 
         $unpriced = $unpriced->map(fn (Product $p) => [
-            'id' => $p->id, 'name' => $p->name,
+            'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'size_label' => $p->size_label, 'category_id' => $p->category_id, 'image_url' => $p->image_url,
             'why' => match (true) {
                 ! $default || ! $default->is_active => 'The default price list is switched off.',
                 $twin = $products->first(fn (Product $o) => $o->id !== $p->id && mb_strtolower(trim($o->name)) === mb_strtolower(trim($p->name))) =>
