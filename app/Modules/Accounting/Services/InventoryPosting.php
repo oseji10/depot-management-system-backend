@@ -56,6 +56,15 @@ class InventoryPosting
         }
     }
 
+    /** Value (kobo) of $qty single items at the cost price set on the product's sold variations; 0 when none is set. */
+    private function fromCostPrice(int $productId, int $qty): int
+    {
+        $p = \App\Modules\Catalogue\Models\Product::withoutGlobalScopes()->with(['units' => fn ($q) => $q->withoutGlobalScopes()->where('is_active', true)])->find($productId);
+        $each = $p ? \App\Modules\Catalogue\Services\StockValuation::perItem($p, fn ($u) => $u->cost_price !== null ? Money::kobo($u->cost_price) : null) : null;
+
+        return $each !== null ? (int) round($qty * $each) : 0;
+    }
+
     /** Approved adjustments and reclassifications. */
     public function adjustment(StockAdjustment $adjustment, User $actor): void
     {
@@ -70,11 +79,13 @@ class InventoryPosting
             if ($delta > 0) {
                 $unitCost = $line->unit_cost !== null ? (float) $line->unit_cost : null;
 
-                if ($unitCost === null && ! $this->costing->hasCost($storeId, $line->product_id)) {
-                    throw ValidationException::withMessages(['lines' => 'Product '.$line->product_id.' has no known cost. Enter a cost per unit on the line.']);
-                }
-
-                $value = $unitCost !== null ? Money::kobo($delta * $unitCost) : $this->costing->valueOf($storeId, $line->product_id, $delta);
+                // No cost is asked on the adjustment form: stock added is valued at its average cost, else the cost price
+                // set on the product, else nothing (like a count gain), rather than blocking the adjustment.
+                $value = match (true) {
+                    $unitCost !== null => Money::kobo($delta * $unitCost),
+                    $this->costing->hasCost($storeId, $line->product_id) => $this->costing->valueOf($storeId, $line->product_id, $delta),
+                    default => $this->fromCostPrice($line->product_id, $delta),
+                };
                 $this->costing->add($storeId, $line->product_id, $delta, $value);
                 $in += $value;
             } elseif ($delta < 0) {

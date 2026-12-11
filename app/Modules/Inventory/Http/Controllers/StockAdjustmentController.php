@@ -169,10 +169,6 @@ class StockAdjustmentController extends Controller
                 throw ValidationException::withMessages(["lines.$i.stock_batch_id" => 'A batch can only be named when removing stock.']);
             }
 
-            if ($data['reason'] === 'opening_balance' && $line['status'] === StockStatus::SALEABLE && ! isset($line['unit_cost'])) {
-                throw ValidationException::withMessages(["lines.$i.unit_cost" => 'Enter what each unit cost, so the opening stock can be valued.']);
-            }
-
             if ($data['kind'] === 'reclassify') {
                 if (empty($line['to_status']) || $line['to_status'] === $line['status'] || $line['quantity'] < 1) {
                     throw ValidationException::withMessages(["lines.$i.to_status" => 'Choose a different status to move stock to, with a positive quantity.']);
