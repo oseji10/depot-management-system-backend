@@ -112,6 +112,57 @@ class SaleController extends Controller
         return response()->json($this->load($id));
     }
 
+    /**
+     * Put a sale on the right customer when the wrong one (or none) was picked. What the sale still owes, its container
+     * deposits and any returns move with it. The new customer must be able to carry what is still owed.
+     */
+    public function changeCustomer(Request $request, int $id): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $data = $request->validate([
+            'customer_id' => ['nullable', 'integer', Rule::exists('customers', 'id')->where('store_id', $storeId)],
+            'reason' => ['nullable', 'string', 'max:255'],
+        ]);
+        $this->visible()->findOrFail($id);
+
+        \Illuminate\Support\Facades\DB::transaction(function () use ($id, $data, $request) {
+            $sale = Sale::lockForUpdate()->findOrFail($id);
+            $to = $data['customer_id'] ?? null;
+
+            abort_if($sale->status !== 'completed', 422, 'Only a completed sale can be moved to another customer.');
+            if ((int) $sale->customer_id === (int) $to) {
+                return;
+            }
+
+            if ($to === null) {
+                abort_if($sale->balance_due > 0, 422, 'This sale is still owed. It needs a named customer; pick one instead of walk-in.');
+            } else {
+                $customer = \App\Modules\Sales\Models\Customer::lockForUpdate()->findOrFail($to);
+                abort_unless($customer->is_active, 422, 'That customer is not active.');
+                if ($sale->balance_due > 0) {
+                    $owing = \App\Modules\Sales\Models\Customer::outstanding([$customer->id])[$customer->id] ?? 0;
+                    abort_if($owing + $sale->balance_due > $customer->credit_limit, 422, sprintf(
+                        '%s owes %s and the credit limit is %s, so they cannot take on the %s still owed on this sale. Raise the limit first.',
+                        $customer->name, number_format($owing / 100, 2), number_format($customer->credit_limit / 100, 2), number_format($sale->balance_due / 100, 2),
+                    ));
+                }
+            }
+
+            $from = $sale->customer_id;
+            $sale->forceFill(['customer_id' => $to])->save();
+
+            // Containers the customer took on this sale, and credit notes already raised on it, follow the sale.
+            \App\Modules\Containers\Models\ContainerMovement::withoutGlobalScopes()->where('store_id', $sale->store_id)
+                ->where('source_type', $sale->getMorphClass())->where('source_id', $sale->id)->where('party_type', 'customer')
+                ->update(['party_id' => $to]);
+            \App\Modules\Sales\Models\SaleReturn::withoutGlobalScopes()->where('sale_id', $sale->id)->update(['customer_id' => $to]);
+
+            \App\Support\Auditing\AuditLogger::record('sale.customer_changed', $sale, ['customer_id' => $from], ['customer_id' => $to, 'reason' => $data['reason'] ?? null], $request->user());
+        });
+
+        return response()->json($this->load($id));
+    }
+
     private function load(int $id): Sale
     {
         return $this->visible()->with([

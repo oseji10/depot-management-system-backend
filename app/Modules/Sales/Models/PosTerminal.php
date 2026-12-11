@@ -21,7 +21,7 @@ class PosTerminal extends Model
     protected array $freedOnDelete = ['name' => 80];
 
     protected $fillable = [
-        'store_id', 'branch_id', 'assigned_user_id', 'account_id', 'name', 'provider', 'terminal_id', 'merchant_id', 'serial_number', 'notes', 'is_active', 'keep_with_rep',
+        'store_id', 'branch_id', 'assigned_user_id', 'used_at', 'account_id', 'name', 'provider', 'terminal_id', 'merchant_id', 'serial_number', 'notes', 'is_active', 'keep_with_rep',
     ];
 
     protected function casts(): array
@@ -56,8 +56,18 @@ class PosTerminal extends Model
             return $q->where('is_active', true)->where('assigned_user_id', $userId);
         }
 
+        // Everyone else (the depot till): the depot's own machines only, never one that goes out on the vans.
         return $q->where('is_active', true)
             ->when($branchId, fn ($q) => $q->where(fn ($w) => $w->whereNull('branch_id')->orWhere('branch_id', $branchId)))
-            ->whereNull('assigned_user_id');
+            ->whereNull('assigned_user_id')
+            ->when(self::hasUsedAt(), fn ($w) => $w->where('used_at', '!=', 'van'));
+    }
+
+    /** True once the used_at migration has run (uploading code before migrating must not break the till). */
+    public static function hasUsedAt(): bool
+    {
+        static $has = null;
+
+        return $has ??= \Illuminate\Support\Facades\Schema::hasColumn('pos_terminals', 'used_at');
     }
 }

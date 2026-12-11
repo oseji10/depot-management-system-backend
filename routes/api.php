@@ -298,6 +298,7 @@ Route::prefix('v1')->group(function () {
         Route::get('sales/{id}/returnable', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'returnable'])->middleware('can:sales.refund');
         Route::post('sales/{id}/returns', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'store'])->middleware('can:sales.refund');
         Route::post('sales/{id}/void', [SaleController::class, 'void'])->middleware('can:sales.refund');
+        Route::post('sales/{id}/customer', [SaleController::class, 'changeCustomer'])->middleware('can:sales.refund');
 
         // Field sales: salesperson accounts, issuing stock to their van, and checking it back in
         Route::get('field/me', [TripController::class, 'mine']);
@@ -389,6 +390,7 @@ Route::prefix('v1')->group(function () {
         Route::post('trips/issue', [TripController::class, 'issue'])->middleware('can:trips.manage');
         Route::get('trips/{id}', [TripController::class, 'show'])->middleware('can:trips.view');
         Route::post('trips/{id}/check-in', [TripController::class, 'checkIn'])->middleware('can:trips.manage');
+        Route::post('trips/{id}/unload', [TripController::class, 'unload'])->middleware('can:trips.manage');
 
         // Offline: a salesperson's phone downloads the day's data, then sends back what it queued
         // Van salesman mobile app: managers share it and send notifications; the app registers its phone and reads them.

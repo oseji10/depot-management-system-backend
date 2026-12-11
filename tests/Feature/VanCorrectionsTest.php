@@ -1,0 +1,226 @@
+<?php
+
+namespace Tests\Feature;
+
+use App\Models\User;
+use App\Modules\Accounting\Models\Account;
+use App\Modules\Accounting\Services\FiscalPeriods;
+use App\Modules\Catalogue\Models\PriceList;
+use App\Modules\Catalogue\Models\Product;
+use App\Modules\Catalogue\Models\ProductCategory;
+use App\Modules\Catalogue\Models\ProductUnit;
+use App\Modules\Catalogue\Models\Unit;
+use App\Modules\Inventory\Services\StockService;
+use App\Modules\Organization\Models\Branch;
+use App\Modules\Organization\Models\Store;
+use App\Modules\Organization\Models\Warehouse;
+use App\Modules\Organization\Services\StoreProvisioner;
+use App\Modules\Procurement\Models\Supplier;
+use App\Modules\Sales\Models\Customer;
+use Database\Seeders\PermissionSeeder;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
+use Laravel\Sanctum\Sanctum;
+use Spatie\Permission\Models\Role;
+use Spatie\Permission\PermissionRegistrar;
+use Tests\TestCase;
+
+/**
+ * Fixing mistakes around van sales: wrong load, wrong customer; and what the till and the van each get to see.
+ * Salespeople and their vans. Money in these tests is kobo. One crate costs 6,000 naira (600,000 kobo) and sells for 6,200 naira (620,000 kobo);
+ * a crate holds 12 bottles, a bottle sells for 600 naira (60,000 kobo).
+ */
+class VanCorrectionsTest extends TestCase
+{
+    use RefreshDatabase;
+
+    private Store $store;
+    private User $owner;
+    private Warehouse $w1;
+    private Product $coke;
+    private Supplier $cocaCola;
+    private int $crate;
+    private int $bottle;
+    private int $refSeq = 5000;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        $this->seed(PermissionSeeder::class);
+        [$this->store, $this->owner] = app(StoreProvisioner::class)->provision([
+            'name' => 'Alpha Depot', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123',
+        ]);
+        $this->owner->refresh();
+
+        $this->w1 = Warehouse::withoutGlobalScopes()->where('store_id', $this->store->id)->firstOrFail();
+        $unit = fn ($abbr) => Unit::withoutGlobalScopes()->where('store_id', $this->store->id)->where('abbreviation', $abbr)->firstOrFail()->id;
+        $this->bottle = $unit('BTL');
+        $this->crate = $unit('CRT');
+
+        $this->coke = Product::withoutGlobalScopes()->create([
+            'store_id' => $this->store->id, 'sku' => 'COKE50', 'name' => 'Coke 50cl', 'packaging' => 'rgb',
+            'category_id' => ProductCategory::withoutGlobalScopes()->where('store_id', $this->store->id)->value('id'), 'base_unit_id' => $this->bottle,
+        ]);
+
+        $prices = [];
+        foreach ([[$this->bottle, 1, true, 600], [$this->crate, 12, false, 6200]] as [$u, $f, $base, $price]) {
+            $pu = ProductUnit::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'product_id' => $this->coke->id, 'unit_id' => $u, 'factor' => $f, 'is_base' => $base]);
+            $prices[] = ['product_unit_id' => $pu->id, 'price' => $price];
+        }
+
+        Sanctum::actingAs($this->owner);
+        $standard = PriceList::withoutGlobalScopes()->where('store_id', $this->store->id)->where('is_default', true)->value('id');
+        $this->putJson("/api/v1/price-lists/{$standard}/prices", ['prices' => $prices])->assertOk();
+
+        $this->cocaCola = Supplier::create(['store_id' => $this->store->id, 'name' => 'Coca-Cola Bottling', 'code' => 'CCB', 'is_manufacturer' => true]);
+        $this->receive(10); // 120 bottles, 6,000,000 kobo of inventory
+    }
+
+    // ---- helpers ----
+
+    private function receive(int $crates): void
+    {
+        $id = $this->postJson('/api/v1/goods-receipts', [
+            'supplier_id' => $this->cocaCola->id, 'warehouse_id' => $this->w1->id, 'received_on' => now()->toDateString(),
+            'supplier_reference' => 'WB-'.$this->refSeq++,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'delivered' => $crates, 'unit_cost' => 6000]],
+        ])->assertCreated()->json('id');
+
+        $this->postJson("/api/v1/goods-receipts/{$id}/post")->assertOk();
+    }
+
+    private function net(string $role): int
+    {
+        $id = Account::withoutGlobalScopes()->where('store_id', $this->store->id)->where('role', $role)->value('id');
+
+        return (int) DB::table('journal_lines as l')->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
+            ->where('l.account_id', $id)->where('e.status', 'posted')
+            ->selectRaw('COALESCE(SUM(l.debit) - SUM(l.credit), 0) AS n')->value('n');
+    }
+
+    private function onHand(int $warehouseId, string $status = 'saleable'): int
+    {
+        return app(StockService::class)->balance($warehouseId, $this->coke->id, $status);
+    }
+
+    /** Creates Musa, a salesperson, and returns [user, van]. */
+    private function rep(string $email = 'musa@a.test'): array
+    {
+        Sanctum::actingAs($this->owner);
+        $id = $this->postJson('/api/v1/reps', [
+            'name' => 'Musa', 'email' => $email, 'password' => 'password123', 'phone' => '0803', 'branch_id' => $this->w1->branch_id,
+        ])->assertCreated()->json('id');
+
+        return [User::findOrFail($id), Warehouse::vanOf($id)];
+    }
+
+    private function issue(User $rep, int $crates = 4): \Illuminate\Testing\TestResponse
+    {
+        Sanctum::actingAs($this->owner);
+
+        return $this->postJson('/api/v1/trips/issue', [
+            'rep_id' => $rep->id, 'from_warehouse_id' => $this->w1->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => $crates]],
+        ]);
+    }
+
+    private function sellFromVan(User $rep, Warehouse $van, int $bottles = 12, array $payments = [['method' => 'cash', 'amount' => 720_000]], array $extra = []): \Illuminate\Testing\TestResponse
+    {
+        Sanctum::actingAs($rep);
+
+        return $this->postJson('/api/v1/sales', array_merge([
+            'warehouse_id' => $van->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => $bottles]],
+            'payments' => $payments,
+        ], $extra));
+    }
+
+
+    public function test_stock_loaded_by_mistake_comes_off_the_van_and_counts_as_never_issued(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 4)->assertCreated()->json('trip.id');
+        $this->sellFromVan($rep, $van, 12)->assertCreated(); // 1 crate sold, 3 left on the van
+
+        Sanctum::actingAs($this->owner);
+        // More than is left: refused.
+        $this->postJson("/api/v1/trips/{$trip}/unload", ['to_warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 4]]])
+            ->assertStatus(422)->assertJsonValidationErrors('lines.0.quantity');
+
+        $r = $this->postJson("/api/v1/trips/{$trip}/unload", ['to_warehouse_id' => $this->w1->id, 'reason' => 'Loaded too many', 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]]])
+            ->assertOk()->json();
+
+        $line = collect($r['lines'])->firstWhere('product_id', $this->coke->id);
+        $this->assertSame(24, $line['issued']);     // 4 crates loaded, 2 taken off = 2 crates issued
+        $this->assertSame(12, $line['with_rep']);   // 1 crate still with them
+        $this->assertSame(0, $line['returned']);    // not a return
+        $this->assertSame(12, $this->onHand($van->id));
+        $this->assertSame(120 - 48 + 24, $this->onHand($this->w1->id));
+        $this->assertSame('unload', collect($r['loads'])->last()['kind']);
+    }
+
+    public function test_a_sale_moves_to_the_right_customer_with_what_it_owes(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $wrong = Customer::create(['store_id' => $this->store->id, 'name' => 'Gloria A', 'type' => 'retail', 'credit_limit' => 10_000_000]);
+        $right = Customer::create(['store_id' => $this->store->id, 'name' => 'Gloria B', 'type' => 'retail', 'credit_limit' => 0]);
+        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $wrong->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]], 'payments' => [['method' => 'cash', 'amount' => 20_000]]])->assertCreated()->json();
+
+        // B is cash-only, so cannot take over what is still owed; walk-in cannot either.
+        $this->postJson("/api/v1/sales/{$sale['id']}/customer", ['customer_id' => $right->id])->assertStatus(422);
+        $this->postJson("/api/v1/sales/{$sale['id']}/customer", ['customer_id' => null])->assertStatus(422);
+
+        $right->update(['credit_limit' => 10_000_000]);
+        $this->postJson("/api/v1/sales/{$sale['id']}/customer", ['customer_id' => $right->id, 'reason' => 'Wrong Gloria'])->assertOk()->assertJsonPath('customer.id', $right->id);
+        $this->assertSame(0, Customer::outstanding([$wrong->id])[$wrong->id] ?? 0);
+        $this->assertSame(600_000, Customer::outstanding([$right->id])[$right->id]);
+        $this->assertDatabaseHas('audit_logs', ['event' => 'sale.customer_changed', 'auditable_id' => $sale['id']]);
+    }
+
+    public function test_a_customers_orders_show_whatever_warehouse_is_picked(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 2)->assertCreated();
+        Sanctum::actingAs($this->owner);
+        $c = Customer::create(['store_id' => $this->store->id, 'name' => 'Gloria', 'type' => 'retail', 'credit_limit' => 0]);
+        $this->sellFromVan($rep, $van, 12, [['method' => 'cash', 'amount' => 720_000]], ['customer_id' => $c->id])->assertCreated();
+
+        Sanctum::actingAs($this->owner);
+        // The depot warehouse is picked in the switcher; the van sale still shows on the customer.
+        $this->withHeaders(['X-Warehouse-Id' => (string) $this->w1->id])->getJson("/api/v1/sales?customer_id={$c->id}")->assertOk()->assertJsonPath('total', 1);
+        $this->withHeaders(['X-Warehouse-Id' => (string) $this->w1->id])->getJson('/api/v1/sales')->assertOk()->assertJsonPath('total', 0);
+    }
+
+    public function test_the_till_lists_depot_machines_and_the_van_sees_its_own_stock_and_account(): void
+    {
+        [$rep, $van] = $this->rep();
+        Sanctum::actingAs($this->owner);
+        $bank = Account::create(['store_id' => $this->store->id, 'code' => '1015', 'name' => 'Moniepoint van', 'type' => 'asset', 'is_bank' => true, 'is_active' => true, 'bank_name' => 'Moniepoint', 'account_number' => '8123456789']);
+        $depot = $this->postJson('/api/v1/pos-terminals', ['name' => 'Counter 1'])->assertCreated()->json('id');
+        $vanPos = $this->postJson('/api/v1/pos-terminals', ['name' => 'Van 1', 'used_at' => 'van', 'account_id' => $bank->id])->assertCreated()->json('id');
+
+        // A second product with stock at the depot but none on the van.
+        $fanta = Product::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'sku' => 'F50', 'name' => 'Fanta 50cl', 'packaging' => 'rgb',
+            'category_id' => $this->coke->category_id, 'base_unit_id' => $this->bottle]);
+        $fpu = ProductUnit::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'product_id' => $fanta->id, 'unit_id' => $this->bottle, 'factor' => 1, 'is_base' => true]);
+        $standard = PriceList::withoutGlobalScopes()->where('store_id', $this->store->id)->where('is_default', true)->value('id');
+        $this->putJson("/api/v1/price-lists/{$standard}/prices", ['prices' => [['product_unit_id' => $fpu->id, 'price' => 500]]])->assertOk();
+        app(StockService::class)->move($this->w1, $fanta->id, 'saleable', 10, 'opening', ['idempotency_key' => 'f-open']);
+
+        $till = $this->getJson("/api/v1/pos/catalogue?warehouse_id={$this->w1->id}")->assertOk()->json();
+        $this->assertSame([$depot], collect($till['terminals'])->pluck('id')->all());
+        $this->assertContains($fanta->id, collect($till['products'])->pluck('id')->all());
+
+        // Van 1 goes out with Musa.
+        $this->postJson('/api/v1/trips/issue', ['rep_id' => $rep->id, 'from_warehouse_id' => $this->w1->id, 'pos_terminal_id' => $vanPos,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]]])->assertCreated();
+
+        Sanctum::actingAs($rep);
+        $boot = $this->getJson('/api/v1/field/bootstrap')->assertOk()->json('catalogue');
+        $this->assertSame([$this->coke->id], collect($boot['products'])->pluck('id')->all());   // only what is on the van
+        $this->assertSame([$vanPos], collect($boot['terminals'])->pluck('id')->all());
+        $this->assertSame([$bank->id], collect($boot['transfer_accounts'])->pluck('id')->all()); // only their machine's account
+    }
+}

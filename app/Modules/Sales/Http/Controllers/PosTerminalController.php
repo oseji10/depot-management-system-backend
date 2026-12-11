@@ -29,9 +29,13 @@ class PosTerminalController extends Controller
     {
         $branch = $request->integer('branch_id') ?: $request->user()->branch_id;
 
+        $terminals = PosTerminal::usableAt($branch, $request->user()->id)->orderBy('name')->get(['id', 'name', 'provider', 'account_id']);
+        $isRep = \App\Modules\Organization\Models\Warehouse::vanOf($request->user()->id) !== null;
+
         return response()->json([
-            'data' => PosTerminal::usableAt($branch, $request->user()->id)->orderBy('name')->get(['id', 'name', 'provider', 'account_id']),
-            'accounts' => \App\Modules\Sales\Services\PosCatalogue::transferAccounts(),
+            'data' => $terminals,
+            // A van salesman sees only their own machine's account.
+            'accounts' => $isRep ? \App\Modules\Sales\Services\PosCatalogue::vanAccounts($terminals) : \App\Modules\Sales\Services\PosCatalogue::transferAccounts(),
         ]);
     }
 
@@ -46,7 +50,7 @@ class PosTerminalController extends Controller
 
         $data = $request->validate($this->rules($storeId));
 
-        return response()->json(PosTerminal::create([...$data, 'keep_with_rep' => ! empty($data['assigned_user_id']), 'store_id' => $storeId])->load(self::WITH), 201);
+        return response()->json(PosTerminal::create([...$this->usedAt($data), 'keep_with_rep' => ! empty($data['assigned_user_id']), 'store_id' => $storeId])->load(self::WITH), 201);
     }
 
     /** Deleting hides the POS terminal (it can be restored). It is refused once anything has used it. */
@@ -61,7 +65,7 @@ class PosTerminalController extends Controller
     {
         $terminal = PosTerminal::findOrFail($id);
         $data = $request->validate($this->rules($terminal->store_id, $terminal));
-        $terminal->update([...$data, 'keep_with_rep' => ! empty($data['assigned_user_id'])]);
+        $terminal->update([...$this->usedAt($data), 'keep_with_rep' => ! empty($data['assigned_user_id'])]);
 
         return response()->json($terminal->load(self::WITH));
     }
@@ -123,6 +127,18 @@ class PosTerminalController extends Controller
         return [$d['from'] ?? now()->startOfMonth()->toDateString(), $d['to'] ?? now()->toDateString()];
     }
 
+    /** A machine carried by a van salesman is a van machine. Before the migration runs the field is left out. */
+    private function usedAt(array $data): array
+    {
+        if (! PosTerminal::hasUsedAt()) {
+            unset($data['used_at']);
+
+            return $data;
+        }
+
+        return ! empty($data['assigned_user_id']) ? [...$data, 'used_at' => 'van'] : $data;
+    }
+
     private function rules(int $storeId, ?PosTerminal $terminal = null): array
     {
         return [
@@ -133,6 +149,7 @@ class PosTerminalController extends Controller
             'serial_number' => ['nullable', 'string', 'max:60'],
             'branch_id' => ['nullable', 'integer', Rule::exists('branches', 'id')->where('store_id', $storeId)],
             'assigned_user_id' => ['nullable', 'integer', Rule::exists('users', 'id')->where('store_id', $storeId)],
+            'used_at' => ['sometimes', Rule::in(['depot', 'van'])],
             'account_id' => ['nullable', 'integer', Rule::exists('accounts', 'id')->where('store_id', $storeId)->where('type', 'asset')],
             'notes' => ['nullable', 'string', 'max:500'],
             'is_active' => ['sometimes', 'boolean'],

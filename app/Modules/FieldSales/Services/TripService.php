@@ -146,7 +146,7 @@ class TripService
                 throw ValidationException::withMessages(['pos_terminal_id' => "{$terminal->name} is already with {$holder}."]);
             }
 
-            $terminal->update(['assigned_user_id' => $rep->id, 'keep_with_rep' => true]);
+            $terminal->update(['assigned_user_id' => $rep->id, 'keep_with_rep' => true, ...(PosTerminal::hasUsedAt() ? ['used_at' => 'van'] : [])]);
         });
     }
 
@@ -233,6 +233,57 @@ class TripService
             }
 
             return $trip;
+        });
+    }
+
+    /**
+     * Takes back stock that was put on the van by mistake (wrong product or too many). Unlike a check-in return it undoes
+     * the load: the trip shows it as never issued, and it goes straight back into a warehouse as saleable stock.
+     *
+     * @param  array<int, array{product_id:int, unit_id:int, quantity:int}>  $lines
+     */
+    public function unload(int $tripId, Warehouse $to, array $lines, ?string $reason, User $actor): Trip
+    {
+        return DB::transaction(function () use ($tripId, $to, $lines, $reason, $actor) {
+            $trip = Trip::lockForUpdate()->findOrFail($tripId);
+            abort_unless($trip->isOpen(), 422, 'This trip is already closed. Use a stock transfer instead.');
+
+            $van = Warehouse::withoutGlobalScopes()->findOrFail($trip->van_warehouse_id);
+            if ($to->isVan() || ! $to->is_active || $to->branch_id !== $van->branch_id) {
+                throw ValidationException::withMessages(['to_warehouse_id' => 'Choose an active warehouse in the same branch to take the stock back.']);
+            }
+
+            $base = $this->toBaseUnits($lines, 'lines');
+            $sold = DB::table('sale_lines')->join('sales', 'sales.id', '=', 'sale_lines.sale_id')
+                ->where('sales.trip_id', $trip->id)->where('sales.status', 'completed')->whereIn('sale_lines.product_id', array_keys($base))
+                ->groupBy('sale_lines.product_id')->selectRaw('sale_lines.product_id, SUM(sale_lines.quantity * sale_lines.factor) AS units')
+                ->pluck('units', 'product_id');
+
+            $load = TripLoad::create([
+                'store_id' => $trip->store_id, 'trip_id' => $trip->id, 'kind' => 'unload', 'warehouse_id' => $to->id,
+                'user_id' => $actor->id, 'note' => $reason,
+            ]);
+
+            $i = 0;
+            foreach ($base as $productId => $qty) {
+                $line = TripLine::where('trip_id', $trip->id)->where('product_id', $productId)->lockForUpdate()->first();
+                $left = $line ? $line->issued - (int) ($sold[$productId] ?? 0) - $line->returned - $line->damaged - $line->shortage : 0;
+                $onVan = (int) DB::table('stock_balances')->where('warehouse_id', $van->id)->where('product_id', $productId)->where('status', StockStatus::SALEABLE)->sum('quantity');
+
+                if ($qty > min($left, $onVan)) {
+                    $p = \App\Modules\Catalogue\Models\Product::with('units.unit')->find($productId);
+                    throw ValidationException::withMessages(["lines.$i.quantity" => sprintf('Only %s of %s is still on the van.', $p ? \App\Support\Qty::text($p, max(0, min($left, $onVan))) : max(0, min($left, $onVan)), $p?->name ?? 'this product')]);
+                }
+
+                $load->lines()->create(['product_id' => $productId, 'status' => StockStatus::SALEABLE, 'quantity' => $qty]);
+                $meta = ['source' => $load, 'reference' => $trip->number, 'note' => $reason ?? 'Loaded by mistake', 'user_id' => $actor->id];
+                $this->stock->move($van, $productId, StockStatus::SALEABLE, -$qty, 'trip_unload', [...$meta, 'idempotency_key' => "tload:{$load->id}:{$productId}:out"]);
+                $this->stock->move($to, $productId, StockStatus::SALEABLE, $qty, 'trip_unload', [...$meta, 'idempotency_key' => "tload:{$load->id}:{$productId}:in"]);
+                $line->decrement('issued', $qty);
+                $i++;
+            }
+
+            return $trip->refresh();
         });
     }
 
@@ -454,7 +505,7 @@ class TripService
         }
 
         PosTerminal::where('assigned_user_id', $rep->id)->where('keep_with_rep', false)->where('id', '!=', $terminal->id)->update(['assigned_user_id' => null]);
-        $terminal->update(['assigned_user_id' => $rep->id]);
+        $terminal->update(['assigned_user_id' => $rep->id, ...(PosTerminal::hasUsedAt() ? ['used_at' => 'van'] : [])]);
         $trip->update(['pos_terminal_id' => $terminal->id]);
     }
 

@@ -36,6 +36,18 @@ class PosCatalogue
             ])->values();
     }
 
+    /**
+     * On a van, a customer's transfer goes to the van salesman's own card machine account, so only that account is shown.
+     * A machine with no settlement account set falls back to the main bank account (the money must be booked somewhere).
+     */
+    public static function vanAccounts($terminals)
+    {
+        $all = self::transferAccounts();
+        $own = $all->filter(fn ($a) => $terminals->pluck('account_id')->filter()->contains($a['id']))->values();
+
+        return $own->isNotEmpty() ? $own : $all->where('is_main', true)->values();
+    }
+
     public function build(Warehouse $warehouse): array
     {
         $effective = $this->prices->effective()->keyBy('product_unit_id');
@@ -75,10 +87,14 @@ class PosCatalogue
                 'bottle_container_id' => $p->bottle_container_id, 'crate_container_id' => $p->crate_container_id, 'crate_size' => $p->crateSize(),
                 'stock' => $p->is_bundle ? ($bundleStock[$p->id] ?? 0) : (int) ($stock[$p->id] ?? 0), 'is_bundle' => (bool) $p->is_bundle, 'units' => $units,
             ];
-        })->filter(fn ($p) => $p['units']->isNotEmpty())->values();
+        })->filter(fn ($p) => $p['units']->isNotEmpty())
+            // A van sells only what was loaded onto it: products with stock on the van (or a mix the van can make up).
+            ->when($warehouse->isVan(), fn ($c) => $c->filter(fn ($p) => $p['stock'] > 0 || $p['units']->contains(fn ($u) => $u['is_group'] && ($u['stock'] ?? 0) > 0)))
+            ->values();
 
         // Active products that have stock here but no price, so they can't be sold yet. The till tells the user about them.
         $unpriced = $products->filter(fn (Product $p) => ($stock[$p->id] ?? 0) > 0 && ! $p->units->contains(fn ($u) => isset($effective[$u->id])));
+        $terminals = PosTerminal::usableAt($warehouse->branch_id, (int) auth()->id())->orderBy('name')->get(['id', 'name', 'provider', 'account_id']);
 
         // Why: a price may exist, but in a list the till does not use (not the default one, or a promo that is not running).
         $elsewhere = \Illuminate\Support\Facades\DB::table('product_prices')->join('price_lists', 'price_lists.id', '=', 'product_prices.price_list_id')
@@ -103,8 +119,8 @@ class PosCatalogue
         return [
             'warehouse' => ['id' => $warehouse->id, 'name' => $warehouse->name, 'branch_id' => $warehouse->branch_id],
             'categories' => ProductCategory::orderBy('name')->get(['id', 'name']),
-            'terminals' => PosTerminal::usableAt($warehouse->branch_id, (int) auth()->id())->orderBy('name')->get(['id', 'name', 'provider', 'account_id']),
-            'transfer_accounts' => self::transferAccounts(),
+            'terminals' => $terminals,
+            'transfer_accounts' => $warehouse->isVan() ? self::vanAccounts($terminals) : self::transferAccounts(),
             'containers' => ContainerType::where('is_active', true)->orderBy('name')->get(['id', 'name', 'kind', 'deposit']),
             'products' => $rows,
             'unpriced' => $unpriced,

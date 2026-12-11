@@ -84,8 +84,9 @@ class TripController extends Controller
 
         $rows = \App\Modules\Sales\Models\PosTerminal::query()->where('is_active', true)
             ->where(fn ($q) => $q->whereNull('assigned_user_id')->when($rep, fn ($w) => $w->orWhere('assigned_user_id', $rep)))
-            ->orderBy('name')->get(['id', 'name', 'provider', 'branch_id', 'assigned_user_id', 'keep_with_rep'])
-            ->map(fn ($t) => [...$t->only(['id', 'name', 'provider', 'branch_id']), 'with_rep' => $rep && $t->assigned_user_id === $rep, 'kept' => (bool) $t->keep_with_rep]);
+            ->orderBy('name')->get()
+            ->map(fn ($t) => [...$t->only(['id', 'name', 'provider', 'branch_id']), 'with_rep' => $rep && $t->assigned_user_id === $rep, 'kept' => (bool) $t->keep_with_rep, 'used_at' => $t->used_at ?? 'depot'])
+            ->sortBy(fn ($t) => [$t['used_at'] === 'van' ? 0 : 1, $t['name']])->values();
 
         return response()->json(['data' => $rows]);
     }
@@ -112,6 +113,24 @@ class TripController extends Controller
         $trip = $this->trips->issue($rep, $from, $data['lines'], $data['note'] ?? null, $request->user(), $data['vehicle_id'] ?? null, $data['pos_terminal_id'] ?? null);
 
         return response()->json($this->trips->report($trip), 201);
+    }
+
+    /** Take stock that was loaded onto the van by mistake back off it. */
+    public function unload(Request $request, int $id): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $data = $request->validate([
+            'to_warehouse_id' => ['required', 'integer'],
+            'reason' => ['nullable', 'string', 'max:500'],
+            'lines' => ['required', 'array', 'min:1', 'max:200'],
+            'lines.*.product_id' => ['required', 'integer', Rule::exists('products', 'id')->where('store_id', $storeId)],
+            'lines.*.unit_id' => ['required', 'integer'],
+            'lines.*.quantity' => ['required', 'integer', 'min:1', 'max:1000000'],
+        ]);
+
+        $trip = $this->trips->unload($id, Warehouse::findOrFail($data['to_warehouse_id']), $data['lines'], $data['reason'] ?? null, $request->user());
+
+        return response()->json($this->trips->report($trip));
     }
 
     public function checkIn(Request $request, int $id): JsonResponse

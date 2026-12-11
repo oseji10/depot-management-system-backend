@@ -24,7 +24,8 @@ class DefaultToChosenWarehouse
         if ($request->isMethod('GET') && ! $request->query->has('warehouse_id') && ($id = $this->access->warehouseId())) {
             $path = trim(preg_replace('#^api/v1/#', '', $request->path()), '/');
 
-            if (in_array($path, self::LISTS, true)) {
+            // A customer's order history is all of it: van deliveries come from the van's own warehouse, not the one picked.
+            if (in_array($path, self::LISTS, true) && ! $request->query->has('customer_id')) {
                 $request->query->set('warehouse_id', (string) $id);
             }
         }
