@@ -175,7 +175,7 @@ class OverviewController extends Controller
             'monthly_basic' => (int) Employee::where('status', 'active')->sum('basic_salary'),
             'last_payroll' => $last ? ['period' => $last->period, 'status' => $last->status, 'net' => $last->total_net] : null,
             'charges_pending' => $charges ? StaffCharge::where('status', 'pending')->count() : null,
-            'charges_outstanding' => $charges ? (int) StaffCharge::where('status', 'approved')->selectRaw('SUM(amount - recovered) AS due')->value('due') : null,
+            'charges_outstanding' => $charges ? (int) StaffCharge::where('status', 'approved')->selectRaw('SUM(CAST(amount AS SIGNED) - CAST(recovered AS SIGNED)) AS due')->value('due') : null,
         ];
     }
 

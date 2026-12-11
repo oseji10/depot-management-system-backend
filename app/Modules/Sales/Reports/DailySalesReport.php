@@ -124,7 +124,7 @@ class DailySalesReport
     private function branches(int $storeId, string $from, string $to): array
     {
         return $this->sales($storeId, $from, $to)->join('branches as b', 'b.id', '=', 'sales.branch_id')
-            ->selectRaw('b.name, COUNT(*) AS n, SUM(sales.total) AS total, SUM(sales.total - sales.cogs_total) AS profit')->groupBy('b.id', 'b.name')->orderByDesc('total')->get()
+            ->selectRaw('b.name, COUNT(*) AS n, SUM(sales.total) AS total, SUM(CAST(sales.total AS SIGNED) - CAST(sales.cogs_total AS SIGNED)) AS profit')->groupBy('b.id', 'b.name')->orderByDesc('total')->get()
             ->map(fn ($r) => ['name' => $r->name, 'orders' => (int) $r->n, 'total' => (int) $r->total, 'profit' => (int) $r->profit])->all();
     }
 
@@ -141,7 +141,7 @@ class DailySalesReport
     {
         $rows = DB::table('sale_lines as l')->joinSub($this->sales($storeId, $from, $to)->select('sales.id'), 's', 's.id', '=', 'l.sale_id')
             ->join('products as p', 'p.id', '=', 'l.product_id')->join('units as un', 'un.id', '=', 'l.unit_id')
-            ->selectRaw('p.id, p.name, un.name AS unit, SUM(l.quantity) AS qty, SUM(l.quantity * l.factor) AS base, SUM(l.line_total) AS revenue, SUM(l.line_total - l.cost_total) AS profit')
+            ->selectRaw('p.id, p.name, un.name AS unit, SUM(l.quantity) AS qty, SUM(l.quantity * l.factor) AS base, SUM(l.line_total) AS revenue, SUM(CAST(l.line_total AS SIGNED) - CAST(l.cost_total AS SIGNED)) AS profit')
             ->groupBy('p.id', 'p.name', 'un.name')->orderByDesc('revenue')->get();
         $sum = max(1, (int) $rows->sum('revenue'));
 

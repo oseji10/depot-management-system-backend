@@ -106,7 +106,7 @@ class BankReconciliationController extends Controller
         $ledger = DB::table('journal_lines as l')->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
             ->leftJoin('bank_statement_matches as m', 'm.journal_line_id', '=', 'l.id')
             ->where('l.store_id', $storeId)->where('l.account_id', $statement->account_id)->where('e.status', 'posted')->whereNull('m.id')
-            ->whereIn('l.id', $data['journal_line_ids'])->get(['l.id', DB::raw('(l.debit - l.credit) as amount')]);
+            ->whereIn('l.id', $data['journal_line_ids'])->get(['l.id', DB::raw('(CAST(l.debit AS SIGNED) - CAST(l.credit AS SIGNED)) as amount')]);
 
         abort_unless($ledger->count() === count(array_unique($data['journal_line_ids'])), 422, 'One of those ledger lines is not available for this account.');
         abort_unless((int) $ledger->sum('amount') === (int) $line->amount, 422, 'The ledger lines you picked add up to '.number_format($ledger->sum('amount') / 100, 2).', not '.number_format($line->amount / 100, 2).'.');
@@ -182,7 +182,7 @@ class BankReconciliationController extends Controller
 
         $matched = DB::table('bank_statement_matches as m')->join('journal_lines as l', 'l.id', '=', 'm.journal_line_id')->join('journal_entries as e', 'e.id', '=', 'l.journal_entry_id')
             ->whereIn('m.bank_statement_line_id', $lines->pluck('id'))
-            ->get(['m.bank_statement_line_id as line_id', 'l.id', 'e.entry_date as date', 'e.number', 'e.memo', DB::raw('(l.debit - l.credit) as amount')])->groupBy('line_id');
+            ->get(['m.bank_statement_line_id as line_id', 'l.id', 'e.entry_date as date', 'e.number', 'e.memo', DB::raw('(CAST(l.debit AS SIGNED) - CAST(l.credit AS SIGNED)) as amount')])->groupBy('line_id');
 
         $from = $statement->period_from->copy()->subDays(BankMatcher::WINDOW_DAYS)->toDateString();
         $to = $statement->period_to->copy()->addDays(BankMatcher::WINDOW_DAYS)->toDateString();

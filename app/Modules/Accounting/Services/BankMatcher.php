@@ -21,7 +21,7 @@ class BankMatcher
             ->where('l.store_id', $storeId)->where('l.account_id', $accountId)->where('e.status', 'posted')
             ->whereNull('m.id')->whereBetween('e.entry_date', [$from, $to])
             ->orderBy('e.entry_date')->orderBy('l.id')
-            ->get(['l.id', 'e.entry_date as date', 'e.number', 'e.memo', DB::raw('(l.debit - l.credit) as amount')])
+            ->get(['l.id', 'e.entry_date as date', 'e.number', 'e.memo', DB::raw('(CAST(l.debit AS SIGNED) - CAST(l.credit AS SIGNED)) as amount')])
             ->map(fn ($r) => (object) ['id' => (int) $r->id, 'date' => substr((string) $r->date, 0, 10), 'number' => $r->number, 'memo' => $r->memo, 'amount' => (int) $r->amount]);
     }
 
