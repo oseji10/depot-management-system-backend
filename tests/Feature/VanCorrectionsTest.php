@@ -340,4 +340,29 @@ class VanCorrectionsTest extends TestCase
         $this->assertDatabaseHas('sync_issues', ['client_ref' => 's-auto-2', 'status' => 'resolved']);
         $this->assertDatabaseHas('sales', ['client_ref' => 's-auto-2', 'created_by' => $rep->id]);
     }
+
+    public function test_a_test_load_is_deleted_as_if_it_never_happened(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 2)->assertCreated()->json('trip.id');          // the test load (2 crates)
+        $test = \App\Modules\FieldSales\Models\TripLoad::withoutGlobalScopes()->where('trip_id', $trip)->value('id');
+        DB::table('trip_loads')->where('id', $test)->update(['created_at' => now()->subMonth()]);
+        DB::table('trips')->where('id', $trip)->update(['opened_at' => now()->subMonth()]);
+        $this->travel(1)->minutes();
+        $this->issue($rep, 3)->assertCreated();                                     // the real load (3 crates)
+
+        $this->artisan('trips:delete-load', ['load' => $test])->assertSuccessful();  // report only
+        $this->assertDatabaseHas('trip_loads', ['id' => $test]);
+
+        $this->artisan('trips:delete-load', ['load' => $test, '--fix' => true])->assertSuccessful();
+        $this->assertDatabaseMissing('trip_loads', ['id' => $test]);
+        $this->assertDatabaseMissing('stock_movements', ['source_id' => $test, 'movement_type' => 'trip_issue', 'quantity' => 24]);
+        $this->assertSame(36, $this->onHand($van->id));                              // only the real 3 crates
+        $this->assertSame(120 - 60, $this->onHand($this->w1->id));                  // the warehouse is not given the test stock back
+        Sanctum::actingAs($this->owner);
+        $r = $this->getJson("/api/v1/trips/{$trip}")->json();
+        $this->assertSame(36, collect($r['lines'])->firstWhere('product_id', $this->coke->id)['issued']);
+        $this->assertCount(1, $r['loads']);
+        $this->assertTrue(\Illuminate\Support\Carbon::parse($r['trip']['opened_at'])->gt(now()->subDay()));  // starts at the real load
+    }
 }
