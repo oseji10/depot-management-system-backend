@@ -149,6 +149,13 @@ class DailyReportSender
             return null;
         }
 
+        // Building the PDF takes far more time and memory than an ordinary page. The automatic send runs from the command
+        // line with no limits; when sent from the page, give the request room too instead of letting it die half way.
+        if (PHP_SAPI !== 'cli') {
+            @set_time_limit(180);
+            $this->raiseMemory(512);
+        }
+
         $options = new \Dompdf\Options();
         $options->set('isRemoteEnabled', false);
         $options->set('defaultFont', 'DejaVu Sans');
@@ -159,6 +166,18 @@ class DailyReportSender
         $dompdf->render();
 
         return $dompdf->output();
+    }
+
+    private function raiseMemory(int $mb): void
+    {
+        $now = trim((string) ini_get('memory_limit'));
+        if ($now === '-1') {
+            return;
+        }
+        $bytes = (int) $now * match (strtolower(substr($now, -1))) { 'g' => 1 << 30, 'm' => 1 << 20, 'k' => 1 << 10, default => 1 };
+        if ($bytes < $mb << 20) {
+            @ini_set('memory_limit', $mb.'M');
+        }
     }
 
     /**

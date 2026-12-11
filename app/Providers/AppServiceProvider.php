@@ -16,6 +16,9 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        // A request that dies outright still tells the app why, instead of showing up as a CORS error.
+        \App\Support\FatalErrorCors::register();
+
         // Email goes through Brevo's HTTP API whenever BREVO_API_KEY is set; otherwise the normal MAIL_* settings apply.
         \Illuminate\Support\Facades\Mail::extend('brevo', fn () => new \App\Mail\BrevoTransport((string) config('depot.brevo.key'), (int) config('depot.brevo.timeout', 10)));
         if (config('depot.brevo.key')) {

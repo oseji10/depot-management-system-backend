@@ -238,13 +238,51 @@ class DailySalesReport
     {
         try {
             if ($store->logo_path && Storage::disk('local')->exists($store->logo_path)) {
+                $bytes = Storage::disk('local')->get($store->logo_path);
+                if ($small = $this->shrink($bytes)) {
+                    return 'data:image/png;base64,'.base64_encode($small);
+                }
                 $mime = Storage::disk('local')->mimeType($store->logo_path) ?: 'image/png';
 
-                return 'data:'.$mime.';base64,'.base64_encode(Storage::disk('local')->get($store->logo_path));
+                return 'data:'.$mime.';base64,'.base64_encode($bytes);
             }
         } catch (\Throwable) {
         }
 
         return null;
+    }
+
+    /**
+     * The logo is printed 42px high, but an uploaded logo can be thousands of pixels wide. Opening a picture that big
+     * inside the PDF uses a lot of memory, more than a web request is allowed, so the report failed when sent from the
+     * page. Shrink it to a small PNG first. Null when it can't be shrunk (the original is used).
+     */
+    private function shrink(string $bytes): ?string
+    {
+        if (! function_exists('imagecreatefromstring') || ! ($size = @getimagesizefromstring($bytes))) {
+            return null;
+        }
+        [$w, $h] = $size;
+        if ($h <= 160 || $w < 1 || $h < 1 || $w * $h > 40_000_000) {
+            return null;
+        }
+        $img = @imagecreatefromstring($bytes);
+        if (! $img) {
+            return null;
+        }
+        $nh = 160;
+        $nw = max(1, (int) round($w * $nh / $h));
+        $out = imagecreatetruecolor($nw, $nh);
+        imagealphablending($out, false);
+        imagesavealpha($out, true);
+        imagefill($out, 0, 0, imagecolorallocatealpha($out, 255, 255, 255, 127));
+        imagecopyresampled($out, $img, 0, 0, 0, 0, $nw, $nh, $w, $h);
+        ob_start();
+        imagepng($out);
+        $png = (string) ob_get_clean();
+        imagedestroy($img);
+        imagedestroy($out);
+
+        return $png !== '' ? $png : null;
     }
 }

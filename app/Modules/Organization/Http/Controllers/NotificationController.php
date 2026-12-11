@@ -21,11 +21,15 @@ class NotificationController extends Controller
     {
         $user = $request->user();
 
-        if ($user->is_super_admin && ! $this->access->storeId() || $this->access->isBranchRestricted()) {
+        // Head-office users see the business's alerts whichever branch they are looking at in the switcher; staff tied to a
+        // branch do not (the alerts are about the whole business).
+        if ($user->is_super_admin && ! $this->access->storeId() || $this->access->isBranchLocked()) {
             return response()->json(['data' => [], 'unread' => 0]);
         }
 
         $storeId = $this->access->requireStoreId();
+        // The alerts are worked out for the whole business, not just the branch picked in the switcher.
+        $this->access->widenToWholeBusiness();
         $this->service->refresh($storeId);
 
         $read = DB::table('notification_reads')->where('user_id', $user->id)->pluck('notification_id')->flip();
