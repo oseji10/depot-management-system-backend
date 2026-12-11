@@ -77,7 +77,7 @@ class AccessScope
             return $this->headerInt('X-Branch-Id');
         }
 
-        if ($this->widened && ! $this->lockedBranchOf($user)) {
+        if ($this->widened && (! $this->lockedBranchOf($user) || $this->widenedLocked)) {
             return null;
         }
 
@@ -187,20 +187,46 @@ class AccessScope
         return $user !== null && ! $user->is_super_admin && $this->lockedBranchOf($user);
     }
 
-    /** For whole-business screens: ignore the branch picker for the rest of this request so totals cover every branch. */
-    public function widenToWholeBusiness(): void
+    /**
+     * For whole-business screens: ignore the branch picker for the rest of this request so totals cover every branch.
+     * $evenIfLocked also widens a login tied to a branch (an accountant working the books).
+     */
+    public function widenToWholeBusiness(bool $evenIfLocked = false): void
     {
         $this->widened = true;
+        $this->widenedLocked = $this->widenedLocked || $evenIfLocked;
     }
 
     private bool $widened = false;
+
+    private bool $widenedLocked = false;
+
+    /** True when the signed-in user holds the Accountant role (in their own business). */
+    public function isAccountant(): bool
+    {
+        $user = Auth::user();
+        if (! $user || ! $user->store_id) {
+            return false;
+        }
+
+        try {
+            app(\Spatie\Permission\PermissionRegistrar::class)->setPermissionsTeamId($user->store_id);
+
+            return $user->roles->contains(fn ($r) => ($r->system_key ?? ($r->name === 'Accountant' ? 'accountant' : null)) === 'accountant');
+        } catch (\Throwable) {
+            return false;
+        }
+    }
 
     /** For write operations: a store context must exist (super admins must pick a store first). */
     public function requireStoreId(): int
     {
         $id = $this->storeId();
 
-        abort_if($id === null, 422, 'Select a store first.');
+        // The app sees code "store_required", asks which business in a pop-up and sends the same request again.
+        if ($id === null) {
+            throw new \Illuminate\Http\Exceptions\HttpResponseException(response()->json(['message' => 'Choose the business to work in.', 'code' => 'store_required'], 422));
+        }
 
         return $id;
     }

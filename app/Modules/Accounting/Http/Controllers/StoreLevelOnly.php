@@ -14,10 +14,12 @@ trait StoreLevelOnly
     {
         $access = app(AccessScope::class);
 
-        abort_if($access->isBranchLocked(), 403, 'Accounting is only available to head-office users.');
+        // Accountants keep the books for the whole business even when their login is tied to a branch.
+        $accountant = $access->isAccountant();
+        abort_if($access->isBranchLocked() && ! $accountant, 403, 'Accounting is only available to head-office users and accountants.');
 
         // The books are for the whole business: an owner who picked one branch in the switcher still sees every entry.
-        $access->widenToWholeBusiness();
+        $access->widenToWholeBusiness($accountant);
 
         return $access->requireStoreId();
     }

@@ -34,6 +34,8 @@ class StockController extends Controller
             ->groupBy('stock_balances.warehouse_id', 'stock_balances.product_id', 'products.name')
             ->orderBy('products.name')
             ->when($request->query('warehouse_id'), fn ($q, $v) => $q->where('stock_balances.warehouse_id', $v))
+            // One product (the stock shown beside a line on the adjustment / transfer forms).
+            ->when($request->query('product_id'), fn ($q, $v) => $q->where('stock_balances.product_id', $v))
             ->when($request->query('category_id'), fn ($q, $v) => $q->where('products.category_id', $v))
             ->when($request->query('search'), fn ($q, $s) => $q->where(
                 fn ($w) => $w->where('products.name', 'like', "%{$s}%")->orWhere('products.sku', 'like', "%{$s}%")

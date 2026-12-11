@@ -53,5 +53,10 @@ class StockValueTest extends TestCase
         $this->assertSame(2, $a['catalogue']['pack_sizes']); // Half crate, Full crate
         $this->assertSame(1, $a['catalogue']['in_stock']);
         $this->assertSame('100 Full crates', $a['catalogue']['slow_movers'][0]['stock']);
+
+        // The stock shown beside a line on the adjustment form: one product, in base units, with its packs to write it.
+        $on = $this->getJson("/api/v1/stock/on-hand?product_id={$p['id']}&include_zero=1&warehouse_id={$w->id}")->assertOk()->json('data');
+        $this->assertCount(1, $on);
+        $this->assertSame(2400, $on[0]['saleable']);
     }
 }
