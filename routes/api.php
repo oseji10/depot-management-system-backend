@@ -289,6 +289,7 @@ Route::prefix('v1')->group(function () {
         Route::delete('customers/{id}', [CustomerController::class, 'destroy'])->middleware('can:customers.manage');
 
         Route::get('sales/summary', [SaleController::class, 'summary'])->middleware('can:sales.view');
+        Route::get('sales/sellers', [SaleController::class, 'sellers'])->middleware('can:sales.view');
         Route::get('sales', [SaleController::class, 'index'])->middleware('can:sales.view');
         Route::post('sales', [SaleController::class, 'store'])->middleware('can:sales.create');
         Route::get('sales/{id}', [SaleController::class, 'show'])->middleware('can:sales.view');

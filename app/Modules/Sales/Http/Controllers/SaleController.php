@@ -31,6 +31,15 @@ class SaleController extends Controller
         return response()->json($rows);
     }
 
+    /** Staff who have made sales, for the "Sold by" filter. */
+    public function sellers(): JsonResponse
+    {
+        $ids = $this->visible()->whereNotNull('created_by')->distinct()->pluck('created_by');
+        $users = \App\Models\User::withoutGlobalScopes()->whereIn('id', $ids)->orderBy('name')->get(['id', 'name']);
+
+        return response()->json(['data' => $users->map(fn ($u) => ['id' => $u->id, 'name' => $u->name])->values()]);
+    }
+
     /** Headline figures for the same filters as the list, ignoring status so voids are counted separately. */
     public function summary(Request $request): JsonResponse
     {
@@ -249,6 +258,8 @@ class SaleController extends Controller
             ->when($withStatus && $request->query('status'), fn ($q, $v) => $q->where('status', $v))
             ->when($request->query('payment_status'), fn ($q, $v) => $q->where('payment_status', $v)->where('status', 'completed'))
             ->when($request->query('customer_id'), fn ($q, $v) => $q->where('customer_id', $v))
+            // One member of staff: the sales they made (a van salesman's sales entered for him count as his).
+            ->when($request->query('created_by'), fn ($q, $v) => $q->where('created_by', $v))
             ->when($request->query('warehouse_id'), fn ($q, $v) => $q->where('warehouse_id', $v))
             ->when($request->query('branch_id'), fn ($q, $v) => $q->where('branch_id', $v))
             ->when($request->query('channel'), fn ($q, $v) => $q->where('channel', $v))

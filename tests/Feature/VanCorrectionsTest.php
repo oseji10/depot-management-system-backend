@@ -365,4 +365,38 @@ class VanCorrectionsTest extends TestCase
         $this->assertCount(1, $r['loads']);
         $this->assertTrue(\Illuminate\Support\Carbon::parse($r['trip']['opened_at'])->gt(now()->subDay()));  // starts at the real load
     }
+
+    public function test_deleting_a_test_load_after_its_stock_was_cleared_keeps_the_real_stock_and_a_short_van_can_be_fixed(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 2)->assertCreated()->json('trip.id');            // test load: 24
+        $test = \App\Modules\FieldSales\Models\TripLoad::withoutGlobalScopes()->where('trip_id', $trip)->value('id');
+        DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['quantity' => 0]); // test stock cleared by hand
+        $this->issue($rep, 3)->assertCreated();                                       // real load: 36
+
+        $this->artisan('trips:delete-load', ['load' => $test, '--fix' => true])->assertSuccessful();
+        $this->assertSame(36, $this->onHand($van->id));                               // the real stock stays
+
+        // A van left short some other way is put right with fix-van-stock.
+        DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['quantity' => 12]);
+        $this->artisan('trips:fix-van-stock', ['trip' => $trip])->assertSuccessful();
+        $this->assertSame(12, $this->onHand($van->id));
+        $this->artisan('trips:fix-van-stock', ['trip' => $trip, '--fix' => true])->assertSuccessful();
+        $this->assertSame(36, $this->onHand($van->id));
+    }
+
+    public function test_sales_can_be_filtered_by_who_made_them(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 2)->assertCreated();
+        $this->sellFromVan($rep, $van, 12)->assertCreated();
+        Sanctum::actingAs($this->owner);
+        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+            'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated();
+
+        $names = collect($this->getJson('/api/v1/sales/sellers')->assertOk()->json('data'))->pluck('id')->all();
+        $this->assertEqualsCanonicalizing([$rep->id, $this->owner->id], $names);
+        $this->getJson("/api/v1/sales?created_by={$rep->id}")->assertOk()->assertJsonPath('total', 1)->assertJsonPath('data.0.creator.id', $rep->id);
+        $this->getJson("/api/v1/sales/summary?created_by={$this->owner->id}")->assertOk()->assertJsonPath('orders', 1)->assertJsonPath('sales', 620_000);
+    }
 }
