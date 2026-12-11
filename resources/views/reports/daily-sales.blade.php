@@ -9,7 +9,7 @@
     ['Gross profit', F::money($t['profit']), F::delta($t['profit'], $y['profit']), 'Margin '.F::number($t['margin']).'%'],
     ['Money received', F::money($t['collected']), F::delta($t['collected'], $y['collected']), 'Incl. '.F::money($r['payments']['debt_collected']).' old debts'],
     ['Sold on credit', F::money($t['credit']), F::delta($t['credit'], $y['credit']), 'Still owed today'],
-    ['Items sold', F::number($t['items']), F::delta($t['items'], $y['items'], false), 'Counted in single units'],
+    ['Items sold', F::number($t['items']), F::delta($t['items'], $y['items'], false), 'Counted the way they were sold'],
     ['Discounts given', F::money($t['discount']), F::delta($t['discount'], $y['discount']), $t['deposits'] ? 'Deposits: '.F::money($t['deposits']) : 'Below list price'],
   ];
 @endphp
@@ -36,7 +36,7 @@
   .grid th { text-align: left; font-size: 8.5px; text-transform: uppercase; letter-spacing: .3px; color: #7a6868; background: #fff3f3; padding: 5px 6px; border-bottom: 1px solid #eadfdf; }
   .grid td { padding: 5px 6px; border-bottom: 1px solid #f1e8e8; }
   .grid tr.total td { font-weight: bold; border-top: 1px solid #261919; border-bottom: 0; }
-  .r { text-align: right; }
+  .r, .grid th.r { text-align: right; }
   .bar { background: #f40009; }
   .barbg { background: #f6eded; }
   .two td.col { width: 50%; vertical-align: top; }
@@ -124,18 +124,18 @@
 
 <h2>Products sold ({{ count($r['products']) }})</h2>
 <table class="grid">
-  <tr><th>Product</th><th>Sold as</th><th class="r">Quantity</th><th class="r">Single units</th><th class="r">Sales</th><th class="r">Gross profit</th><th style="width:16%">Share of sales</th></tr>
+  <tr><th>Product</th><th class="r">Quantity</th><th class="r">Sales</th><th class="r">Gross profit</th><th style="width:16%">Share of sales</th></tr>
   @forelse ($r['products'] as $p)
     <tr>
-      <td>{{ $p['name'] }}</td><td>{{ $p['unit'] }}</td><td class="r">{{ F::number($p['qty']) }}</td><td class="r muted">{{ F::number($p['base']) }}</td>
+      <td>{{ $p['name'] }}</td><td class="r">{{ $p['qty'] }}</td>
       <td class="r">{{ F::money($p['revenue']) }}</td><td class="r">{{ F::money($p['profit']) }}</td>
       <td><div class="barbg" style="height:7px"><div class="bar" style="height:7px; width:{{ max(1, min(100, $p['share'])) }}%"></div></div><span class="muted" style="font-size:8px">{{ F::number($p['share']) }}%</span></td>
     </tr>
   @empty
-    <tr><td colspan="7" class="muted">Nothing sold today.</td></tr>
+    <tr><td colspan="5" class="muted">Nothing sold today.</td></tr>
   @endforelse
   @if (count($r['products']))
-    <tr class="total"><td colspan="3">Total</td><td class="r">{{ F::number($t['items']) }}</td><td class="r">{{ F::money($t['sales']) }}</td><td class="r">{{ F::money($t['profit']) }}</td><td></td></tr>
+    <tr class="total"><td colspan="2">Total</td><td class="r">{{ F::money($t['sales']) }}</td><td class="r">{{ F::money($t['profit']) }}</td><td></td></tr>
   @endif
 </table>
 
@@ -143,11 +143,11 @@
   <td class="col left">
     <h2>Sales by staff</h2>
     <table class="grid">
-      <tr><th>Staff</th><th class="r">Orders</th><th class="r">Sales</th><th class="r">On credit</th></tr>
+      <tr><th>Staff</th><th class="r">Orders</th><th class="r">Sales</th><th class="r">Share</th><th class="r">On credit</th></tr>
       @forelse ($r['staff'] as $s)
-        <tr><td>{{ $s['name'] }}</td><td class="r">{{ $s['orders'] }}</td><td class="r">{{ F::money($s['total']) }}</td><td class="r">{{ $s['credit'] ? F::money($s['credit']) : '–' }}</td></tr>
+        <tr><td>{{ $s['name'] }}</td><td class="r">{{ $s['orders'] }}</td><td class="r">{{ F::money($s['total']) }}</td><td class="r"><b>{{ F::number($s['share']) }}%</b></td><td class="r">{{ $s['credit'] ? F::money($s['credit']) : '–' }}</td></tr>
       @empty
-        <tr><td colspan="4" class="muted">No sales today.</td></tr>
+        <tr><td colspan="5" class="muted">No sales today.</td></tr>
       @endforelse
     </table>
   </td>
@@ -170,6 +170,23 @@
     @endif
   </td>
 </tr></table>
+
+@if (count($r['staff']))
+<div style="page-break-inside: avoid">
+<h2>What each staff sold</h2>
+<table class="grid">
+  <thead><tr><th style="width:24%">Staff</th><th>Products sold</th></tr></thead>
+  @foreach ($r['staff'] as $s)
+    <tr style="page-break-inside: avoid">
+      <td style="vertical-align:top"><b>{{ $s['name'] }}</b><br><span class="muted">{{ F::money($s['total']) }} · {{ F::number($s['share']) }}% of sales<br>{{ $s['orders'] }} {{ $s['orders'] === 1 ? 'order' : 'orders' }}{{ $s['van'] ? ' · van' : '' }}</span></td>
+      <td style="vertical-align:top; line-height:1.55">
+        @foreach ($s['products'] as $p)<span style="white-space:nowrap">{{ $p['name'] }} – <b>{{ $p['qty'] }}</b></span>@if (! $loop->last)<span class="muted"> · </span>@endif @endforeach
+      </td>
+    </tr>
+  @endforeach
+</table>
+</div>
+@endif
 
 <table class="two"><tr>
   <td class="col left">
@@ -194,7 +211,7 @@
     <h2>Low stock ({{ count($r['low_stock']) }})</h2>
     <table class="grid">
       @forelse ($r['low_stock'] as $l)
-        <tr><td>{{ $l['name'] }}<br><span class="muted">{{ $l['warehouse'] }}</span></td><td class="r"><span class="down">{{ F::number($l['qty']) }}</span> <span class="muted">/ min {{ F::number($l['min']) }}</span></td></tr>
+        <tr><td>{{ $l['name'] }}<br><span class="muted">{{ $l['warehouse'] }}</span></td><td class="r"><span class="down">{{ $l['qty'] }}</span> <span class="muted">/ min {{ $l['min'] }}</span></td></tr>
       @empty
         <tr><td class="muted">Nothing below its reorder level.</td></tr>
       @endforelse

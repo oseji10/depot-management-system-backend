@@ -25,6 +25,20 @@ class User extends Authenticatable
 
     protected $hidden = ['password', 'remember_token'];
 
+    protected static function booted(): void
+    {
+        // Everyone who works in a business is listed as one of its people, so the daily report, alerts and the
+        // business switcher find them. People added before this was done are filled in by a migration.
+        static::saved(function (User $user) {
+            if ($user->store_id && ! $user->is_super_admin && ($user->wasRecentlyCreated || $user->wasChanged('store_id')) && \Illuminate\Support\Facades\Schema::hasTable('user_stores')) {
+                \Illuminate\Support\Facades\DB::table('user_stores')->insertOrIgnore([
+                    'user_id' => $user->id, 'store_id' => $user->store_id, 'branch_id' => $user->branch_id,
+                    'is_owner' => false, 'created_at' => now(), 'updated_at' => now(),
+                ]);
+            }
+        });
+    }
+
     protected function casts(): array
     {
         return [

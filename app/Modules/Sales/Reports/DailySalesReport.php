@@ -2,6 +2,8 @@
 
 namespace App\Modules\Sales\Reports;
 
+use App\Support\Qty;
+use App\Modules\Catalogue\Models\Product;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -128,27 +130,46 @@ class DailySalesReport
             ->map(fn ($r) => ['name' => $r->name, 'orders' => (int) $r->n, 'total' => (int) $r->total, 'profit' => (int) $r->profit])->all();
     }
 
-    /** Who sold what: cashiers at the counter and van salesmen. */
+    /** Who sold what: cashiers at the counter and van salesmen, their share of the day's sales and the products each sold. */
     private function staff(int $storeId, string $from, string $to): array
     {
-        return $this->sales($storeId, $from, $to)->join('users as u', 'u.id', '=', 'sales.created_by')
-            ->selectRaw('u.name, COUNT(*) AS n, SUM(sales.total) AS total, SUM(sales.balance_due) AS credit')->groupBy('u.id', 'u.name')->orderByDesc('total')->limit(15)->get()
-            ->map(fn ($r) => ['name' => $r->name, 'orders' => (int) $r->n, 'total' => (int) $r->total, 'credit' => (int) $r->credit])->all();
+        return array_map(fn ($s) => [
+            'name' => $s['name'], 'orders' => $s['orders'], 'total' => $s['sales'], 'credit' => $s['credit'], 'share' => $s['share'],
+            'van' => $s['van_share'] >= 50, 'products' => $s['products'],
+        ], app(StaffPerformance::class)->build($storeId, $from, $to)['staff']);
     }
 
-    /** Every product sold today, by the variation it was sold in, biggest earner first. */
+    /**
+     * Every product sold today, biggest earner first, with how much was sold written the way the product is sold
+     * ("20 Full crates + 3 Half crates", or a plain number), never in the pieces stock is counted in.
+     */
     private function products(int $storeId, string $from, string $to): array
     {
         $rows = DB::table('sale_lines as l')->joinSub($this->sales($storeId, $from, $to)->select('sales.id'), 's', 's.id', '=', 'l.sale_id')
-            ->join('products as p', 'p.id', '=', 'l.product_id')->join('units as un', 'un.id', '=', 'l.unit_id')
-            ->selectRaw('p.id, p.name, un.name AS unit, SUM(l.quantity) AS qty, SUM(l.quantity * l.factor) AS base, SUM(l.line_total) AS revenue, SUM(CAST(l.line_total AS SIGNED) - CAST(l.cost_total AS SIGNED)) AS profit')
-            ->groupBy('p.id', 'p.name', 'un.name')->orderByDesc('revenue')->get();
+            ->join('products as p', 'p.id', '=', 'l.product_id')
+            ->selectRaw('p.id, p.name, SUM(l.quantity * l.factor) AS base, SUM(l.line_total) AS revenue, SUM(CAST(l.line_total AS SIGNED) - CAST(l.cost_total AS SIGNED)) AS profit')
+            ->groupBy('p.id', 'p.name')->orderByDesc('revenue')->get();
         $sum = max(1, (int) $rows->sum('revenue'));
+        $qty = $this->quantities($rows->map(fn ($r) => [(int) $r->id, (int) $r->base])->all());
 
-        return $rows->map(fn ($r) => [
-            'name' => $r->name, 'unit' => $r->unit, 'qty' => (int) $r->qty, 'base' => (int) $r->base,
+        return $rows->map(fn ($r, $i) => [
+            'name' => $r->name, 'qty' => $qty[$i],
             'revenue' => (int) $r->revenue, 'profit' => (int) $r->profit, 'share' => round($r->revenue / $sum * 100, 1),
         ])->all();
+    }
+
+    /**
+     * Stock counts written the way each product is sold.
+     *
+     * @param  list<array{0: int, 1: int}>  $pairs  product id, quantity in stock-counting units
+     * @return list<string>
+     */
+    private function quantities(array $pairs): array
+    {
+        $products = Product::withoutGlobalScopes()->with('units.unit')->whereIn('id', array_unique(array_column($pairs, 0)))->get()->keyBy('id');
+
+        // Whole variations only: "7 Crates", never "7.75 Crates" for a few loose bottles.
+        return array_map(fn ($p) => ($product = $products->get($p[0])) ? Qty::text($product, $p[1], true) : number_format($p[1]), $pairs);
     }
 
     private function customers(int $storeId, string $from, string $to): array
@@ -212,12 +233,16 @@ class DailySalesReport
             return [];
         }
 
-        return DB::table('reorder_levels as r')->where('r.store_id', $storeId)
+        $rows = DB::table('reorder_levels as r')->where('r.store_id', $storeId)
             ->join('products as p', 'p.id', '=', 'r.product_id')->join('warehouses as w', 'w.id', '=', 'r.warehouse_id')
             ->leftJoin('stock_balances as b', fn ($j) => $j->on('b.product_id', '=', 'r.product_id')->on('b.warehouse_id', '=', 'r.warehouse_id')->where('b.status', '=', 'saleable'))
-            ->selectRaw('p.name, w.name AS warehouse, r.min_quantity AS min, COALESCE(SUM(b.quantity),0) AS qty')
-            ->groupBy('r.id', 'p.name', 'w.name', 'r.min_quantity')->havingRaw('COALESCE(SUM(b.quantity),0) <= r.min_quantity')
-            ->orderBy('qty')->limit(15)->get()->map(fn ($r) => ['name' => $r->name, 'warehouse' => $r->warehouse, 'qty' => (int) $r->qty, 'min' => (int) $r->min])->all();
+            ->selectRaw('p.id, p.name, w.name AS warehouse, r.min_quantity AS min, COALESCE(SUM(b.quantity),0) AS qty')
+            ->groupBy('r.id', 'p.id', 'p.name', 'w.name', 'r.min_quantity')->havingRaw('COALESCE(SUM(b.quantity),0) <= r.min_quantity')
+            ->orderBy('qty')->limit(15)->get();
+        // Written the way the product is sold, never in the pieces stock is counted in.
+        $text = $this->quantities($rows->flatMap(fn ($r) => [[(int) $r->id, (int) $r->qty], [(int) $r->id, (int) $r->min]])->all());
+
+        return $rows->values()->map(fn ($r, $i) => ['name' => $r->name, 'warehouse' => $r->warehouse, 'qty' => $text[$i * 2], 'min' => $text[$i * 2 + 1]])->all();
     }
 
     /** Sales for the 7 days ending on the report day, for the small chart. */

@@ -19,10 +19,16 @@
       </tr>
     @endforeach
   </table>
+  @if (count($r['staff']))
+    <p style="margin:18px 0 6px;font-weight:bold;">Sales by staff</p>
+    @foreach ($r['staff'] as $st)
+      <p style="margin:0 0 3px;font-size:14px;">{{ $st['name'] }} <span style="color:#6b5a5a;">· {{ F::money($st['total']) }} · {{ F::number($st['share']) }}%</span></p>
+    @endforeach
+  @endif
   @if (count($r['products']))
     <p style="margin:18px 0 6px;font-weight:bold;">Top products</p>
     @foreach (array_slice($r['products'], 0, 5) as $p)
-      <p style="margin:0 0 3px;font-size:14px;">{{ F::number($p['qty']) }} × {{ $p['unit'] }} {{ $p['name'] }} <span style="color:#6b5a5a;">· {{ F::money($p['revenue']) }}</span></p>
+      <p style="margin:0 0 3px;font-size:14px;">{{ $p['name'] }} · {{ $p['qty'] }} <span style="color:#6b5a5a;">· {{ F::money($p['revenue']) }}</span></p>
     @endforeach
   @endif
   <p style="margin:18px 0 0;font-size:13px;color:#6b5a5a;">

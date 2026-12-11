@@ -36,7 +36,11 @@ class Qty
         return $regular ? ['name' => ''] + $pack : $pack;
     }
 
-    public static function text(Product $product, int $qty): string
+    /**
+     * @param  bool  $whole  Whole variations only: a loose leftover smaller than any variation is left out ("7 Crates",
+     *                       never "7.75 Crates"). For reports, where the exact count of loose bottles doesn't matter.
+     */
+    public static function text(Product $product, int $qty, bool $whole = false): string
     {
         $product->loadMissing('units.unit');
         $base = $product->units->firstWhere('is_base', true)?->unit?->name;
@@ -45,6 +49,9 @@ class Qty
             // Shown as a plain number of the product: in its pack when it is counted in pieces.
             $pack = $product->units->where('is_base', false)->where('is_group', false)->where('is_active', true)->sortByDesc('factor')->first();
             $n = $pack && ! $base ? $qty / $pack->factor : $qty;
+            if ($whole) {
+                $n = $n < 0 ? -floor(-$n) : floor($n);
+            }
 
             return is_int($n) || floor($n) == $n ? number_format((int) $n) : rtrim(rtrim(number_format($n, 2), '0'), '.');
         }
@@ -56,7 +63,7 @@ class Qty
         $parts = [];
         foreach ($packs as $i => $u) {
             $n = intdiv($left, (int) $u->factor);
-            if ($i === $packs->count() - 1 && ! $base && $left % $u->factor !== 0) {
+            if ($i === $packs->count() - 1 && ! $base && ! $whole && $left % $u->factor !== 0) {
                 $n = round($left / $u->factor, 2);
             }
             if ($n > 0) {
