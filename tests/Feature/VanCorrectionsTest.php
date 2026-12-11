@@ -223,4 +223,74 @@ class VanCorrectionsTest extends TestCase
         $this->assertSame([$vanPos], collect($boot['terminals'])->pluck('id')->all());
         $this->assertSame([$bank->id], collect($boot['transfer_accounts'])->pluck('id')->all()); // only their machine's account
     }
+
+    private function staff(string $roleKey, string $email): User
+    {
+        $u = new User(['name' => ucfirst(strtok($email, '@')), 'email' => $email, 'password' => bcrypt('password123')]);
+        $u->forceFill(['store_id' => $this->store->id, 'is_active' => true])->save();
+        app(PermissionRegistrar::class)->setPermissionsTeamId($this->store->id);
+        $u->assignRole(Role::where('store_id', $this->store->id)->where('system_key', $roleKey)->firstOrFail());
+
+        return $u->fresh();
+    }
+
+    public function test_a_cashier_adds_a_forgotten_item_to_a_van_sale_and_voiding_undoes_it_all(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 4)->assertCreated()->json('trip.id');
+        Sanctum::actingAs($this->owner);
+        $c = Customer::create(['store_id' => $this->store->id, 'name' => 'Gloria', 'type' => 'retail', 'credit_limit' => 10_000_000]);
+        $sale = $this->sellFromVan($rep, $van, 12, [['method' => 'cash', 'amount' => 720_000]], ['customer_id' => $c->id])->assertCreated()->json();
+        $sales0 = $this->net('sales');
+
+        // A depot manager cannot; the cashier can.
+        Sanctum::actingAs($this->staff('depot_manager', 'mgr@a.test'));
+        $this->postJson("/api/v1/sales/{$sale['id']}/lines", ['lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]]])->assertForbidden();
+
+        Sanctum::actingAs($this->staff('sales_cashier', 'cash@a.test'));
+        $this->getJson("/api/v1/sales/{$sale['id']}/catalogue")->assertOk()->assertJsonPath('warehouse.id', $van->id);
+        // One crate added: half paid in cash (his cash), the rest owed by Gloria.
+        $r = $this->postJson("/api/v1/sales/{$sale['id']}/lines", ['note' => 'Forgot the second crate',
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]], 'payments' => [['method' => 'cash', 'amount' => 300_000]]])
+            ->assertOk()->json();
+
+        $this->assertSame(720_000 + 620_000, $r['total']);
+        $this->assertSame(320_000, $r['balance_due']);
+        $this->assertSame('partial', $r['payment_status']);
+        $this->assertSame(48 - 24, $this->onHand($van->id));
+        $this->assertSame($sales0 - 620_000, $this->net('sales')); // credit balance grows
+        $this->assertSame(320_000, Customer::outstanding([$c->id])[$c->id]);
+        Sanctum::actingAs($this->owner);
+        $report = $this->getJson("/api/v1/trips/{$trip}")->json();
+        $this->assertSame(24, collect($report['lines'])->firstWhere('product_id', $this->coke->id)['sold']);
+        $this->assertSame(720_000 + 300_000, $report['money']['cash_expected']); // the van salesman's cash to hand in
+
+        // Void: stock back on the van, every entry reversed.
+        Sanctum::actingAs($this->owner);
+        $this->postJson("/api/v1/sales/{$sale['id']}/void", ['reason' => 'test'])->assertOk();
+        $this->assertSame(48, $this->onHand($van->id));
+        $this->assertSame($sales0 + 720_000, $this->net('sales'));
+    }
+
+    public function test_a_cashier_enters_a_sale_the_van_salesman_forgot(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 4)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($this->staff('sales_cashier', 'cash@a.test'));
+        $this->getJson('/api/v1/van-sales/trips')->assertOk()->assertJsonPath('data.0.rep.id', $rep->id);
+        $this->getJson("/api/v1/van-sales/trips/{$trip}/catalogue")->assertOk()->assertJsonPath('warehouse.id', $van->id);
+        $s = $this->postJson("/api/v1/van-sales/trips/{$trip}/sales", [
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]], 'payments' => [['method' => 'cash', 'amount' => 1_240_000]],
+        ])->assertCreated()->json();
+
+        $this->assertSame($trip, $s['trip_id']);
+        $this->assertSame($rep->id, $s['created_by']);
+        $this->assertStringContainsString('Recorded at the depot by', $s['note']);
+        $this->assertSame(24, $this->onHand($van->id)); // 4 crates loaded, 2 sold: 2 left
+        Sanctum::actingAs($this->owner);
+        $report = $this->getJson("/api/v1/trips/{$trip}")->json();
+        $this->assertSame(24, collect($report['lines'])->firstWhere('product_id', $this->coke->id)['sold']);
+        $this->assertSame(1_240_000, $report['money']['cash_expected']);
+    }
 }

@@ -59,27 +59,7 @@ class SaleController extends Controller
     {
         $storeId = $this->access->requireStoreId();
 
-        $data = $request->validate([
-            'warehouse_id' => ['required', 'integer'],
-            'customer_id' => ['nullable', 'integer', Rule::exists('customers', 'id')->where('store_id', $storeId)],
-            'channel' => ['sometimes', Rule::in(Sale::CHANNELS)],
-            'note' => ['nullable', 'string', 'max:500'],
-            'client_ref' => ['nullable', 'string', 'max:64'],
-            'lines' => ['required', 'array', 'min:1', 'max:100'],
-            'lines.*.product_id' => ['required', 'integer'],
-            'lines.*.unit_id' => ['required', 'integer'],
-            'lines.*.quantity' => ['required', 'integer', 'min:1', 'max:100000'],
-            'lines.*.unit_price' => ['nullable', 'integer', 'min:0', 'max:100000000000'],
-            'lines.*.mix_layout_id' => ['nullable', 'integer', 'required_with:lines.*.mix_group'], 'lines.*.mix_group' => ['nullable', 'string', 'max:20'],
-            'payments' => ['sometimes', 'array', 'max:5'],
-            'empties_returned' => ['sometimes', 'array', 'max:20'],
-            'empties_returned.*.container_type_id' => ['required', 'integer'],
-            'empties_returned.*.quantity' => ['required', 'integer', 'min:1', 'max:100000'],
-            'payments.*.method' => ['required', Rule::in(SalePayment::METHODS)],
-            'payments.*.amount' => ['required', 'integer', 'min:1', 'max:100000000000'],
-            'payments.*.reference' => ['nullable', 'string', 'max:80'], 'payments.*.pos_terminal_id' => ['nullable', 'integer'],
-            'payments.*.transfer_to' => ['nullable', Rule::in(['pos', 'account'])], 'payments.*.account_id' => ['nullable', 'integer'],
-        ]);
+        $data = $request->validate(['warehouse_id' => ['required', 'integer'], ...$this->saleRules($storeId)]);
 
         $sale = $this->service->create($data, $request->user());
 
@@ -161,6 +141,90 @@ class SaleController extends Controller
         });
 
         return response()->json($this->load($id));
+    }
+
+    /** What a sale's lines, payments and empties may look like (a new sale, or one entered for a van salesman). */
+    private function saleRules(int $storeId): array
+    {
+        return [
+            'customer_id' => ['nullable', 'integer', Rule::exists('customers', 'id')->where('store_id', $storeId)],
+            'channel' => ['sometimes', Rule::in(Sale::CHANNELS)],
+            'note' => ['nullable', 'string', 'max:500'],
+            'client_ref' => ['nullable', 'string', 'max:64'],
+            'lines' => ['required', 'array', 'min:1', 'max:100'],
+            'lines.*.product_id' => ['required', 'integer'],
+            'lines.*.unit_id' => ['required', 'integer'],
+            'lines.*.quantity' => ['required', 'integer', 'min:1', 'max:100000'],
+            'lines.*.unit_price' => ['nullable', 'integer', 'min:0', 'max:100000000000'],
+            'lines.*.mix_layout_id' => ['nullable', 'integer', 'required_with:lines.*.mix_group'], 'lines.*.mix_group' => ['nullable', 'string', 'max:20'],
+            'payments' => ['sometimes', 'array', 'max:5'],
+            'empties_returned' => ['sometimes', 'array', 'max:20'],
+            'empties_returned.*.container_type_id' => ['required', 'integer'],
+            'empties_returned.*.quantity' => ['required', 'integer', 'min:1', 'max:100000'],
+            'payments.*.method' => ['required', Rule::in(SalePayment::METHODS)],
+            'payments.*.amount' => ['required', 'integer', 'min:1', 'max:100000000000'],
+            'payments.*.reference' => ['nullable', 'string', 'max:80'], 'payments.*.pos_terminal_id' => ['nullable', 'integer'],
+            'payments.*.transfer_to' => ['nullable', Rule::in(['pos', 'account'])], 'payments.*.account_id' => ['nullable', 'integer'],
+        ];
+    }
+
+    /**
+     * Items left off a sale, added afterwards (accountants and cashiers). Stock comes from the sale's warehouse or van;
+     * what is not paid now is owed by the customer.
+     */
+    public function addLines(Request $request, int $id): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $rules = $this->saleRules($storeId);
+        $data = $request->validate([
+            'note' => ['nullable', 'string', 'max:255'],
+            ...array_filter($rules, fn ($k) => str_starts_with($k, 'lines') || str_starts_with($k, 'payments'), ARRAY_FILTER_USE_KEY),
+        ]);
+        $this->visible()->findOrFail($id);
+        $this->service->addLines($id, $data, $request->user());
+
+        return response()->json($this->load($id));
+    }
+
+    /** Products and prices for adding to a sale: from the sale's own warehouse (a van's stock, with the van salesman's machine). */
+    public function catalogueFor(int $id, \App\Modules\Sales\Services\PosCatalogue $catalogue): JsonResponse
+    {
+        $sale = $this->visible()->findOrFail($id);
+        $warehouse = Warehouse::withoutGlobalScopes()->findOrFail($sale->warehouse_id);
+
+        return response()->json($catalogue->build($warehouse, $warehouse->isVan() ? $warehouse->assigned_user_id : null));
+    }
+
+    /** Van salesmen out on the road now, for entering a sale one of them forgot. */
+    public function vanTrips(): JsonResponse
+    {
+        $trips = \App\Modules\FieldSales\Models\Trip::with(['rep:id,name', 'van:id,name'])->where('status', 'open')->orderByDesc('opened_at')->get();
+
+        return response()->json(['data' => $trips->map(fn ($t) => ['id' => $t->id, 'number' => $t->number, 'opened_at' => $t->opened_at, 'rep' => $t->rep, 'van' => $t->van])->values()]);
+    }
+
+    public function tripCatalogue(int $tripId, \App\Modules\Sales\Services\PosCatalogue $catalogue): JsonResponse
+    {
+        $trip = \App\Modules\FieldSales\Models\Trip::where('status', 'open')->findOrFail($tripId);
+
+        return response()->json($catalogue->build(Warehouse::withoutGlobalScopes()->findOrFail($trip->van_warehouse_id), $trip->rep_id));
+    }
+
+    /**
+     * A sale the van salesman made but forgot to enter, recorded for him at the depot before he is checked in. It is his
+     * sale on his trip: the stock comes off his van and cash he took counts in what he must hand in.
+     */
+    public function storeForTrip(Request $request, int $tripId): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $data = $request->validate($this->saleRules($storeId));
+        $trip = \App\Modules\FieldSales\Models\Trip::findOrFail($tripId);
+        abort_unless($trip->isOpen(), 422, 'This van has already been checked in. Correct its stock with an adjustment instead.');
+        $rep = \App\Models\User::withoutGlobalScopes()->findOrFail($trip->rep_id);
+
+        $sale = $this->service->create([...$data, 'warehouse_id' => $trip->van_warehouse_id, 'channel' => $data['channel'] ?? 'delivery'], $request->user(), ['as' => $rep]);
+
+        return response()->json(Sale::with([...self::WITH, 'lines.product:id,name,sku,size_label', 'lines.unit:id,name', 'payments'])->findOrFail($sale->id), 201);
     }
 
     private function load(int $id): Sale

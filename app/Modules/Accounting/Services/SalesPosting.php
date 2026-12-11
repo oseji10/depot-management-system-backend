@@ -48,6 +48,22 @@ class SalesPosting
         ]);
     }
 
+    /** Items added to a sale afterwards: booked like a sale, under the sale, with their own key. */
+    public function saleAddition(Sale $sale, string $tag, int $value, int $deposit, int $cogs, User $actor): void
+    {
+        $this->ledger->post($sale->store_id, [
+            'date' => now()->toDateString(), 'memo' => "Items added to sale {$sale->number}", 'branch_id' => $sale->branch_id,
+            'source' => $sale, 'posting_key' => self::saleKey($sale).":{$tag}", 'user_id' => $actor->id,
+            'lines' => [
+                ['account' => 'receivables', 'debit' => $value + $deposit],
+                ['account' => 'sales', 'credit' => $value],
+                ['account' => 'container_deposits', 'credit' => $deposit],
+                ['account' => 'cogs', 'debit' => $cogs],
+                ['account' => 'inventory', 'credit' => $cogs],
+            ],
+        ]);
+    }
+
     public function payment(Sale $sale, SalePayment $payment, User $actor): void
     {
         $this->ledger->post($sale->store_id, [
@@ -119,6 +135,12 @@ class SalesPosting
         }
         if ($entry && $entry->reversed_at === null) {
             $this->ledger->reverse($entry->id, $actor, $reason);
+        }
+
+        // Items added to the sale afterwards were booked as their own entries.
+        $added = JournalEntry::withoutGlobalScopes()->where('store_id', $sale->store_id)->where('posting_key', 'like', self::saleKey($sale).':add%')->whereNull('reversed_at')->get();
+        foreach ($added as $e) {
+            $this->ledger->reverse($e->id, $actor, $reason);
         }
 
         foreach ($sale->lines as $line) {

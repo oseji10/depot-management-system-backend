@@ -29,7 +29,7 @@ class Permissions
             'purchasing.view', 'purchasing.manage',
         ],
         'Sales' => [
-            'sales.view', 'sales.create', 'sales.discount', 'sales.refund', 'sales.import',
+            'sales.view', 'sales.create', 'sales.discount', 'sales.refund', 'sales.import', 'sales.amend',
             'terminals.view', 'terminals.manage',
             'customers.view', 'customers.manage',
             'proformas.view', 'proformas.manage',
@@ -74,8 +74,9 @@ class Permissions
 
         return [
             'Owner' => $all,
-            'Administrator' => $all,
-            'Depot Manager' => array_values(array_diff($all, ['roles.manage', 'business.manage'])),
+            // Adding to a sale after the fact (sales.amend) is kept to accountants and cashiers (and the Owner).
+            'Administrator' => array_values(array_diff($all, ['sales.amend'])),
+            'Depot Manager' => array_values(array_diff($all, ['roles.manage', 'business.manage', 'sales.amend'])),
             // Accountants can do everything an administrator can. Leave their branches empty to give them every branch;
             // tick branches on the Users page to keep one to those branches only.
             'Accountant' => $all,
@@ -86,7 +87,7 @@ class Permissions
                 'trips.view', 'trips.manage',
             ],
             'Sales Cashier' => [
-                'branches.view', 'warehouses.view', 'products.view', 'inventory.view', 'customers.view', 'customers.manage', 'sales.view', 'sales.create', 'containers.view', 'containers.manage', 'proformas.view', 'proformas.manage',
+                'branches.view', 'warehouses.view', 'products.view', 'inventory.view', 'customers.view', 'customers.manage', 'sales.view', 'sales.create', 'sales.amend', 'containers.view', 'containers.manage', 'proformas.view', 'proformas.manage',
             ],
             // Van salesmen and drivers. They can only sell from their own van, and only see their own sales.
             'Van Salesman' => ['products.view', 'customers.view', 'customers.manage', 'sales.view', 'sales.create', 'expenses.view', 'expenses.create', 'proformas.view', 'proformas.manage'],

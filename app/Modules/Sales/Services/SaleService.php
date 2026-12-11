@@ -67,10 +67,13 @@ class SaleService
                 return $existing;   // a retried request: hand back the sale that was already made
             }
 
-            $trip = $this->tripFor($warehouse, $actor);
+            // A sale a van salesman forgot to enter can be recorded for him at the depot (opts['as'] = the van salesman): it
+            // is his sale on his trip, and money he took counts as his; only who typed it in differs.
+            $seller = $opts['as'] ?? $actor;
+            $trip = $this->tripFor($warehouse, $seller);
 
             // Card payments must say which machine took them; transfers say where the money went.
-            $data['payments'] = array_map(fn ($p) => $this->preparePayment($p, $warehouse->branch_id, $actor, $storeId), $data['payments'] ?? []);
+            $data['payments'] = array_map(fn ($p) => $this->preparePayment($p, $warehouse->branch_id, $seller, $storeId), $data['payments'] ?? []);
 
             $lines = $this->assertMixes($this->priceLines($data['lines'], $actor, $opts), $storeId);
             $soldAt = $this->soldAt($opts, $trip, $storeId);
@@ -104,7 +107,8 @@ class SaleService
                 'client_ref' => $ref, 'offline' => (bool) ($opts['offline'] ?? false), 'synced_at' => ($opts['offline'] ?? false) ? now() : null, 'channel' => $data['channel'] ?? 'counter', 'status' => 'completed',
                 'payment_status' => $due === 0 ? 'paid' : ($paid === 0 ? 'unpaid' : 'partial'),
                 'sold_at' => $soldAt, 'subtotal' => $subtotal, 'discount_total' => $subtotal - $total, 'total' => $total, 'deposit_total' => $deposit,
-                'amount_paid' => $paid, 'balance_due' => $due, 'note' => $data['note'] ?? null, 'created_by' => $actor->id,
+                'amount_paid' => $paid, 'balance_due' => $due, 'created_by' => $seller->id,
+                'note' => $seller->id !== $actor->id ? trim(($data['note'] ?? '').' (Recorded at the depot by '.$actor->name.')') : ($data['note'] ?? null),
             ]);
             $this->dropLeftovers($sale);
 
@@ -134,8 +138,99 @@ class SaleService
             $this->containers->recordSale($sale, $plan, $customer, $actor);
 
             foreach ($data['payments'] ?? [] as $p) {
-                $this->record($sale, $p, $actor, $soldAt);
+                $this->record($sale, $p, $actor, $soldAt, $seller);
             }
+
+            return $sale;
+        });
+    }
+
+    /**
+     * Adds items that were left off a sale. Stock comes out of the sale's own warehouse (or van) now, the extra value goes
+     * on the sale, and it is booked as its own entry so voiding the sale still undoes everything. What is not paid now is
+     * owed on the customer's account. On a van sale the money is the van salesman's (his cash to hand in, his machine).
+     *
+     * @param  array{lines: array, payments?: array, note?: ?string}  $data
+     */
+    public function addLines(int $saleId, array $data, User $actor): Sale
+    {
+        return DB::transaction(function () use ($saleId, $data, $actor) {
+            $sale = Sale::lockForUpdate()->findOrFail($saleId);
+            abort_unless($sale->status === 'completed', 422, 'A voided sale cannot be changed.');
+            abort_if(str_starts_with((string) $sale->client_ref, \App\Support\Imports\OrderImporter::REF), 422, 'This order was imported as history and cannot be changed.');
+
+            $warehouse = Warehouse::withoutGlobalScopes()->findOrFail($sale->warehouse_id);
+            $storeId = $sale->store_id;
+            $seller = $actor;
+            if ($warehouse->isVan()) {
+                $trip = $sale->trip_id ? Trip::withoutGlobalScopes()->find($sale->trip_id) : null;
+                abort_unless($trip && $trip->isOpen(), 422, 'This van has already been checked in, so its stock is closed. Correct it with a stock adjustment instead.');
+                $seller = User::withoutGlobalScopes()->findOrFail($trip->rep_id);
+            }
+
+            $payments = array_map(fn ($p) => $this->preparePayment($p, $sale->branch_id, $seller, $storeId), $data['payments'] ?? []);
+            $lines = $this->assertMixes($this->priceLines($data['lines'], $actor), $storeId);
+            $listAdd = array_sum(array_column($lines, 'list_total'));
+            $add = array_sum(array_column($lines, 'line_total'));
+            if ($add <= 0) {
+                throw ValidationException::withMessages(['lines' => 'The items added must have a value above zero.']);
+            }
+
+            $customer = $sale->customer_id ? Customer::lockForUpdate()->find($sale->customer_id) : null;
+            $plan = $this->containers->plan($this->containers->required($lines), [], $customer, $storeId);
+            $deposit = $plan['deposit'];
+            $paid = array_sum(array_column($payments, 'amount'));
+            if ($paid > $add + $deposit) {
+                throw ValidationException::withMessages(['payments' => sprintf('The payment is more than the items added (%s).', number_format(($add + $deposit) / 100, 2))]);
+            }
+            $owed = $add + $deposit - $paid;
+            if ($owed > 0) {
+                if (! $customer) {
+                    throw ValidationException::withMessages(['payments' => 'This sale is to a walk-in customer, so the added items must be paid now. Or change the sale to the customer first.']);
+                }
+                $owing = Customer::outstanding([$customer->id])[$customer->id] ?? 0;
+                if ($owing + $owed > $customer->credit_limit) {
+                    throw ValidationException::withMessages(['payments' => sprintf('%s owes %s and the credit limit is %s. Take more payment now or raise the limit.',
+                        $customer->name, number_format($owing / 100, 2), number_format($customer->credit_limit / 100, 2))]);
+                }
+            }
+
+            $tag = 'add'.now()->format('YmdHis').\Illuminate\Support\Str::lower(\Illuminate\Support\Str::random(4));
+            $cogs = 0;
+            foreach ($lines as $line) {
+                $base = $line['quantity'] * $line['factor'];
+                $this->bundles->move($warehouse, $line['product_id'], StockStatus::SALEABLE, -$base, 'sale', [
+                    'source' => $sale, 'reference' => $sale->number, 'user_id' => $actor->id, 'note' => 'Added to the sale afterwards',
+                    'idempotency_key' => "sale:{$sale->id}:{$sale->number}:{$tag}:{$line['product_id']}:{$line['unit_id']}:{$line['index']}",
+                ], $line['unit_id']);
+                $cost = $this->bundles->issue($storeId, $line['product_id'], $base, $line['unit_id']);
+                $cogs += $cost;
+                $sale->lines()->create([
+                    'store_id' => $storeId, 'product_id' => $line['product_id'], 'unit_id' => $line['unit_id'], 'factor' => $line['factor'],
+                    'quantity' => $line['quantity'], 'list_price' => $line['list_price'], 'unit_price' => $line['unit_price'],
+                    'line_total' => $line['line_total'], 'cost_total' => $cost,
+                    'mix_layout_id' => $line['mix_layout_id'], 'mix_group' => $line['mix_group'], 'mix_label' => $line['mix_label'] ?? null,
+                ]);
+            }
+
+            $before = $sale->only(['total', 'balance_due']);
+            $due = $sale->balance_due + $add + $deposit;
+            $sale->update([
+                'subtotal' => $sale->subtotal + $listAdd, 'discount_total' => $sale->discount_total + ($listAdd - $add), 'total' => $sale->total + $add,
+                'deposit_total' => $sale->deposit_total + $deposit, 'cogs_total' => $sale->cogs_total + $cogs, 'balance_due' => $due,
+                'payment_status' => $due <= 0 ? 'paid' : ($sale->amount_paid > 0 ? 'partial' : 'unpaid'),
+            ]);
+            $this->posting->saleAddition($sale, $tag, $add, $deposit, $cogs, $actor);
+            $this->containers->recordSale($sale, $plan, $customer, $actor);
+
+            foreach ($payments as $p) {
+                $this->record($sale->refresh(), $p, $actor, null, $seller);
+            }
+
+            \App\Support\Auditing\AuditLogger::record('sale.items_added', $sale, $before, [
+                'total' => $sale->refresh()->total, 'balance_due' => $sale->balance_due, 'added' => $add, 'note' => $data['note'] ?? null,
+                'lines' => array_map(fn ($l) => ['product_id' => $l['product_id'], 'unit_id' => $l['unit_id'], 'quantity' => $l['quantity'], 'line_total' => $l['line_total']], $lines),
+            ], $actor);
 
             return $sale;
         });
@@ -319,12 +414,12 @@ class SaleService
         return $at;
     }
 
-    private function record(Sale $sale, array $p, User $actor, ?Carbon $at = null): SalePayment
+    private function record(Sale $sale, array $p, User $actor, ?Carbon $at = null, ?User $receiver = null): SalePayment
     {
         $payment = SalePayment::create([
             'store_id' => $sale->store_id, 'branch_id' => $sale->branch_id, 'sale_id' => $sale->id,
             'method' => $p['method'], 'pos_terminal_id' => $p['pos_terminal_id'] ?? null, 'transfer_to' => $p['transfer_to'] ?? null, 'account_id' => $p['account_id'] ?? null, 'amount' => $p['amount'], 'reference' => $p['reference'] ?? null,
-            'paid_at' => $at ?? now(), 'received_by' => $actor->id,
+            'paid_at' => $at ?? now(), 'received_by' => ($receiver ?? $actor)->id,
         ]);
 
         $paid = $sale->amount_paid + ($sale->wasRecentlyCreated ? 0 : $p['amount']);

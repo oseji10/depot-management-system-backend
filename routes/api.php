@@ -299,6 +299,12 @@ Route::prefix('v1')->group(function () {
         Route::post('sales/{id}/returns', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'store'])->middleware('can:sales.refund');
         Route::post('sales/{id}/void', [SaleController::class, 'void'])->middleware('can:sales.refund');
         Route::post('sales/{id}/customer', [SaleController::class, 'changeCustomer'])->middleware('can:sales.refund');
+        // Fixing what was left out (accountants and cashiers): add items to a sale, or enter a van salesman's forgotten sale.
+        Route::get('sales/{id}/catalogue', [SaleController::class, 'catalogueFor'])->middleware('can:sales.amend');
+        Route::post('sales/{id}/lines', [SaleController::class, 'addLines'])->middleware('can:sales.amend');
+        Route::get('van-sales/trips', [SaleController::class, 'vanTrips'])->middleware('can:sales.amend');
+        Route::get('van-sales/trips/{tripId}/catalogue', [SaleController::class, 'tripCatalogue'])->middleware('can:sales.amend');
+        Route::post('van-sales/trips/{tripId}/sales', [SaleController::class, 'storeForTrip'])->middleware('can:sales.amend');
 
         // Field sales: salesperson accounts, issuing stock to their van, and checking it back in
         Route::get('field/me', [TripController::class, 'mine']);

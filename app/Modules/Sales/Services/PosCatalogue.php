@@ -48,7 +48,8 @@ class PosCatalogue
         return $own->isNotEmpty() ? $own : $all->where('is_main', true)->values();
     }
 
-    public function build(Warehouse $warehouse): array
+    /** $forUserId: whose card machines to offer (a van salesman's, when his sale is entered for him at the depot). */
+    public function build(Warehouse $warehouse, ?int $forUserId = null): array
     {
         $effective = $this->prices->effective()->keyBy('product_unit_id');
 
@@ -94,7 +95,7 @@ class PosCatalogue
 
         // Active products that have stock here but no price, so they can't be sold yet. The till tells the user about them.
         $unpriced = $products->filter(fn (Product $p) => ($stock[$p->id] ?? 0) > 0 && ! $p->units->contains(fn ($u) => isset($effective[$u->id])));
-        $terminals = PosTerminal::usableAt($warehouse->branch_id, (int) auth()->id())->orderBy('name')->get(['id', 'name', 'provider', 'account_id']);
+        $terminals = PosTerminal::usableAt($warehouse->branch_id, $forUserId ?? (int) auth()->id())->orderBy('name')->get(['id', 'name', 'provider', 'account_id']);
 
         // Why: a price may exist, but in a list the till does not use (not the default one, or a promo that is not running).
         $elsewhere = \Illuminate\Support\Facades\DB::table('product_prices')->join('price_lists', 'price_lists.id', '=', 'product_prices.price_list_id')
