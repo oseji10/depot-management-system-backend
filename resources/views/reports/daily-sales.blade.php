@@ -37,6 +37,12 @@
   .grid td { padding: 5px 6px; border-bottom: 1px solid #f1e8e8; }
   .grid tr.total td { font-weight: bold; border-top: 1px solid #261919; border-bottom: 0; }
   .r, .grid th.r { text-align: right; }
+  .staffsold { margin-bottom: 10px; }
+  .staffsold tr.who td { background: #fbeaea; border-bottom: 1px solid #eadfdf; padding: 6px; font-size: 10px; }
+  .staffsold .r-float { float: right; color: #5a4a4a; }
+  .staffsold .tag { margin-left: 6px; padding: 1px 4px; border-radius: 3px; background: #2b2b2b; color: #fff; font-size: 7px; font-weight: bold; }
+  .staffsold td.gap, .staffsold th.gap { border-left: 1px solid #eadfdf; padding-left: 8px; }
+  .staffsold td { font-size: 9px; }
   .bar { background: #f40009; }
   .barbg { background: #f6eded; }
   .two td.col { width: 50%; vertical-align: top; }
@@ -172,20 +178,35 @@
 </tr></table>
 
 @if (count($r['staff']))
-<div style="page-break-inside: avoid">
-<h2>What each staff sold</h2>
-<table class="grid">
-  <thead><tr><th style="width:24%">Staff</th><th>Products sold</th></tr></thead>
-  @foreach ($r['staff'] as $s)
-    <tr style="page-break-inside: avoid">
-      <td style="vertical-align:top"><b>{{ $s['name'] }}</b><br><span class="muted">{{ F::money($s['total']) }} · {{ F::number($s['share']) }}% of sales<br>{{ $s['orders'] }} {{ $s['orders'] === 1 ? 'order' : 'orders' }}{{ $s['van'] ? ' · van' : '' }}</span></td>
-      <td style="vertical-align:top; line-height:1.55">
-        @foreach ($s['products'] as $p)<span style="white-space:nowrap">{{ $p['name'] }} – <b>{{ $p['qty'] }}</b></span>@if (! $loop->last)<span class="muted"> · </span>@endif @endforeach
+{{-- One small table per person: a heading bar, then their products two to a row (product, quantity, sales).
+     The section heading stays on the same page as the first person. --}}
+@foreach ($r['staff'] as $s)
+  @php $pairs = array_chunk($s['products'], 2); @endphp
+  @if ($loop->first)<div style="page-break-inside: avoid"><h2>What each staff sold</h2>@endif
+  <table class="grid staffsold" style="page-break-inside: avoid">
+    <tr class="who">
+      <td colspan="6">
+        <b>{{ $s['name'] }}</b>@if ($s['van'])<span class="tag">VAN</span>@endif
+        <span class="r-float">{{ F::money($s['total']) }} &nbsp;·&nbsp; <b>{{ F::number($s['share']) }}%</b> of sales &nbsp;·&nbsp; {{ $s['orders'] }} {{ $s['orders'] === 1 ? 'order' : 'orders' }}</span>
       </td>
     </tr>
-  @endforeach
-</table>
-</div>
+    <tr><th style="width:20%">Product</th><th class="r" style="width:20%">Quantity</th><th class="r" style="width:10%">Sales</th><th style="width:20%" class="gap">Product</th><th class="r" style="width:20%">Quantity</th><th class="r" style="width:10%">Sales</th></tr>
+    @forelse ($pairs as $pair)
+      <tr>
+        @foreach ([0, 1] as $k)
+          @if (isset($pair[$k]))
+            <td @class(['gap' => $k === 1])>{{ $pair[$k]['name'] }}</td><td class="r"><b>{{ $pair[$k]['qty'] }}</b></td><td class="r muted">{{ F::money($pair[$k]['sales']) }}</td>
+          @else
+            <td class="gap"></td><td></td><td></td>
+          @endif
+        @endforeach
+      </tr>
+    @empty
+      <tr><td colspan="6" class="muted">No products.</td></tr>
+    @endforelse
+  </table>
+  @if ($loop->first)</div>@endif
+@endforeach
 @endif
 
 <table class="two"><tr>
