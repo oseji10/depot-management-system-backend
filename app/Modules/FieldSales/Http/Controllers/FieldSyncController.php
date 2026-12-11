@@ -29,6 +29,8 @@ class FieldSyncController extends Controller
         $van = Warehouse::vanOf($user->id);
         abort_unless($van, 403, 'This account has no van.');
 
+        // Auto sync first, so the stock this download carries already counts sales that have just gone through.
+        $this->sync->retryOpen($user->id, 10);
         $trip = $this->trips->openTripFor($user);
         // A van salesman with routes downloads only those routes' customers; the rest can be loaded on request (see customers()).
         $mine = RepRoutes::customerIds($user->id);
@@ -47,6 +49,8 @@ class FieldSyncController extends Controller
             'other_routes' => $mine === null ? [] : $this->otherRoutes($user->id),
             'expense_categories' => ExpenseCategory::where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'can_discount' => $user->can('sales.discount'),
+            // Turned-down items that have since gone through (auto sync), so the device stops showing them as turned down.
+            'resolved' => $this->sync->resolvedFor($user->id),
         ]);
     }
 
@@ -96,8 +100,10 @@ class FieldSyncController extends Controller
 
         $results = $this->sync->process($data['items'], $user, $data['snapshot_at'] ?? null);
         $this->note($user->id, $data['pending'] ?? 0);
+        // Auto sync: anything of his turned down earlier is tried again now (the cause may have been put right).
+        $this->sync->retryOpen($user->id, 10, minAgeSeconds: 30);
 
-        return response()->json(['results' => $results, 'server_time' => now()->toIso8601String()]);
+        return response()->json(['results' => $results, 'server_time' => now()->toIso8601String(), 'resolved' => $this->sync->resolvedFor($user->id)]);
     }
 
     /** A heartbeat: lets the depot see the phone is alive and how many items it is still holding. */
@@ -105,8 +111,9 @@ class FieldSyncController extends Controller
     {
         $data = $request->validate(['pending' => ['required', 'integer', 'min:0', 'max:100000']]);
         $this->note($request->user()->id, $data['pending']);
+        $this->sync->retryOpen($request->user()->id, 10, minAgeSeconds: 30);
 
-        return response()->json(['ok' => true, 'server_time' => now()->toIso8601String()]);
+        return response()->json(['ok' => true, 'server_time' => now()->toIso8601String(), 'resolved' => $this->sync->resolvedFor($request->user()->id)]);
     }
 
     private function note(int $userId, int $pending): void

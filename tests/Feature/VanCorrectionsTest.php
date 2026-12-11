@@ -293,4 +293,51 @@ class VanCorrectionsTest extends TestCase
         $this->assertSame(24, collect($report['lines'])->firstWhere('product_id', $this->coke->id)['sold']);
         $this->assertSame(1_240_000, $report['money']['cash_expected']);
     }
+
+    public function test_auto_sync_puts_a_turned_down_van_sale_through_once_the_cause_is_fixed(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 1)->assertCreated()->json('trip.id'); // 1 crate (12 bottles) on the van
+
+        // He sold 2 crates on the road: only 1 is on the van, so the office turns it down.
+        Sanctum::actingAs($rep);
+        $item = ['type' => 'sale', 'client_ref' => 's-auto-1', 'data' => ['lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
+            'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]];
+        $this->postJson('/api/v1/field/sync', ['items' => [$item]])->assertOk()->assertJsonPath('results.0.status', 'rejected');
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 's-auto-1', 'status' => 'open']);
+
+        // The warehouse tops the van up: the sale goes through by itself.
+        $this->issue($rep, 1)->assertCreated();
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 's-auto-1', 'status' => 'resolved']);
+        $this->assertSame(0, $this->onHand($van->id));
+
+        // His device learns it on its next check-in, with the sale number.
+        Sanctum::actingAs($rep);
+        $resolved = $this->postJson('/api/v1/field/ping', ['pending' => 0])->assertOk()->json('resolved');
+        $this->assertSame('s-auto-1', $resolved[0]['client_ref']);
+        $this->assertStringStartsWith('SAL-', $resolved[0]['number']);
+        Sanctum::actingAs($this->owner);
+        $this->assertSame(1_240_000, $this->getJson("/api/v1/trips/{$trip}")->json('money.cash_expected'));
+    }
+
+    public function test_the_scheduled_auto_sync_retries_as_each_van_salesman(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 1)->assertCreated();
+        Sanctum::actingAs($rep);
+        $this->postJson('/api/v1/field/sync', ['items' => [['type' => 'sale', 'client_ref' => 's-auto-2', 'data' => [
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]], 'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]]]])
+            ->assertJsonPath('results.0.status', 'rejected');
+
+        // Still short: the job tries, it stays turned down.
+        app('auth')->forgetGuards();
+        $this->artisan('sync-issues:retry')->assertSuccessful();
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 's-auto-2', 'status' => 'open']);
+
+        // Stock put on the van another way (no top-up trigger): the next run puts the sale through.
+        app(StockService::class)->move($van, $this->coke->id, 'saleable', 12, 'opening', ['idempotency_key' => 'auto-2-extra']);
+        $this->artisan('sync-issues:retry')->assertSuccessful();
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 's-auto-2', 'status' => 'resolved']);
+        $this->assertDatabaseHas('sales', ['client_ref' => 's-auto-2', 'created_by' => $rep->id]);
+    }
 }

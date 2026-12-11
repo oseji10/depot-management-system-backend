@@ -81,6 +81,9 @@ class Qty
     {
         $num = is_float($n) ? rtrim(rtrim(number_format($n, 2), '0'), '.') : number_format($n);
 
-        return trim($num.' '.($n == 1 || preg_match('/s$/i', $name) ? $name : $name.'s'));
+        // A name typed in capitals gets a capital S: "2 FULL CRATES", never "2 FULL CRATEs".
+        $s = $name === mb_strtoupper($name) && preg_match('/[A-Z]/', $name) ? 'S' : 's';
+
+        return trim($num.' '.($n == 1 || preg_match('/s$/i', $name) ? $name : $name.$s));
     }
 }

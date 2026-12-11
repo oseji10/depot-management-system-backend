@@ -111,6 +111,12 @@ class TripController extends Controller
         $from = Warehouse::findOrFail($data['from_warehouse_id']);
 
         $trip = $this->trips->issue($rep, $from, $data['lines'], $data['note'] ?? null, $request->user(), $data['vehicle_id'] ?? null, $data['pos_terminal_id'] ?? null);
+        // Stock just arrived on the van: sales of his turned down for "not enough stock" can go through now.
+        try {
+            app(\App\Modules\FieldSales\Services\SyncService::class)->retryOpen($rep->id, 25);
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         return response()->json($this->trips->report($trip), 201);
     }

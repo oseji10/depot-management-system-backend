@@ -12,3 +12,6 @@ Schedule::command('reports:daily-sales')->everyFifteenMinutes()->withoutOverlapp
 
 // Alerts (low stock, debts, approvals…) worked out and emailed even when nobody has the app open.
 Schedule::command('notifications:refresh')->hourly()->withoutOverlapping()->runInBackground();
+
+// Auto sync: turned-down van sales are tried again by themselves, so they go through once the cause is put right.
+Schedule::command('sync-issues:retry')->everyFiveMinutes()->withoutOverlapping()->runInBackground();

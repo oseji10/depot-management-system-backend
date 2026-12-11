@@ -65,6 +65,52 @@ class SyncService
         return $results;
     }
 
+    /**
+     * Auto sync: tries the open (turned-down) items again by themselves, oldest first, so a sale that failed for a reason
+     * since put right (a price set, stock loaded, a credit limit raised) goes through without anyone pressing Retry.
+     * Runs for one van salesman when his device checks in or his van is topped up, and for everyone on a schedule.
+     * Items that keep failing are tried less often (after 10 tries, only on the schedule, once an hour).
+     *
+     * @return array{fixed:int, still:int}
+     */
+    public function retryOpen(int $userId, int $limit = 25, bool $includeStubborn = false, int $minAgeSeconds = 0): array
+    {
+        $fixed = 0;
+        $still = 0;
+        $issues = SyncIssue::withoutGlobalScopes()->where('status', 'open')->where('user_id', $userId)
+            // Not one that was turned down a moment ago in this same exchange.
+            ->when($minAgeSeconds > 0, fn ($q) => $q->where('updated_at', '<', now()->subSeconds($minAgeSeconds)))
+            ->where(fn ($w) => $w->where('attempts', '<', 10)->when($includeStubborn, fn ($o) => $o->orWhere('updated_at', '<', now()->subHour())))
+            ->orderBy('id')->limit($limit)->get();
+
+        foreach ($issues as $issue) {
+            try {
+                $result = $this->retry($issue);
+            } catch (Throwable $e) {
+                report($e);
+                $result = ['status' => 'rejected'];
+            }
+            ($result['status'] ?? '') === 'rejected' ? $still++ : $fixed++;
+        }
+
+        return ['fixed' => $fixed, 'still' => $still];
+    }
+
+    /**
+     * Items of this van salesman that were turned down but have since gone through, so his device can stop showing them
+     * as turned down (and stop holding their stock).
+     *
+     * @return list<array{client_ref:string, kind:string, number:?string}>
+     */
+    public function resolvedFor(int $userId): array
+    {
+        return SyncIssue::withoutGlobalScopes()->where('user_id', $userId)->where('status', 'resolved')
+            ->where('resolved_at', '>=', now()->subDays(3))->get(['kind', 'client_ref', 'resolution'])
+            ->map(fn ($i) => ['client_ref' => $i->client_ref, 'kind' => $i->kind,
+                'number' => preg_match('/Recorded as (\S+)/', (string) $i->resolution, $m) && ! str_starts_with($m[1], 'customer') ? $m[1] : null])
+            ->values()->all();
+    }
+
     /** Runs a rejected item again as the van salesman who made it. Used by managers. */
     public function retry(SyncIssue $issue, bool $reprice = false): array
     {
