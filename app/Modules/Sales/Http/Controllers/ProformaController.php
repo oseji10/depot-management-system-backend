@@ -162,7 +162,7 @@ class ProformaController extends Controller
         $sale = $sales->create([
             'warehouse_id' => $data['warehouse_id'], 'customer_id' => $proforma->customer_id, 'channel' => 'counter',
             'note' => 'From proforma '.$proforma->number, 'lines' => $lines, 'payments' => $data['payments'] ?? [],
-        ], $request->user(), ['honour_quote' => true]);
+        ], $request->user(), ['honour_quote' => true, 'skip_credit_limit' => true]);
 
         $proforma->update(['status' => 'converted', 'converted_sale_id' => $sale->id]);
 
@@ -228,7 +228,8 @@ class ProformaController extends Controller
             $lines[] = [
                 'product_id' => $product->id, 'unit_id' => $l['unit_id'], 'factor' => $unit->factor, 'quantity' => $l['quantity'],
                 // "RGB Coke 50cl · FULL CRATE"; never "· pc" for the hidden counting unit.
-                'description' => trim($product->name.($product->size_label ? ' '.$product->size_label : '').(\App\Support\Qty::isPiece($unit->unit?->name) ? '' : ' · '.$unit->unit->name)),
+                // The size only when the name doesn't already carry it ("RGB Coke 50cl", never "RGB Coke 50cl 50cl").
+                'description' => trim($product->name.($product->size_label && ! str_contains(mb_strtolower($product->name), mb_strtolower(trim($product->size_label))) ? ' '.$product->size_label : '').(\App\Support\Qty::isPiece($unit->unit?->name) ? '' : ' · '.$unit->unit->name)),
                 'unit_price' => $l['unit_price'], 'list_price' => $list, 'line_total' => $l['unit_price'] * $l['quantity'],
             ];
         }

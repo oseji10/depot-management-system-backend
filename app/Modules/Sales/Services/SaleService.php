@@ -99,7 +99,7 @@ class SaleService
             }
 
             $due = $total + $deposit - $paid;
-            $customer = $this->customerFor($data['customer_id'] ?? null, $due, $storeId);
+            $customer = $this->customerFor($data['customer_id'] ?? null, $due, $storeId, (bool) ($opts['skip_credit_limit'] ?? false));
 
             $sale = Sale::create([
                 'store_id' => $storeId, 'branch_id' => $warehouse->branch_id, 'warehouse_id' => $warehouse->id, 'trip_id' => $trip?->id,
@@ -537,7 +537,7 @@ class SaleService
     }
 
     /** Anything not paid on the spot becomes credit, which needs a named customer with room under their limit. */
-    private function customerFor(?int $customerId, int $due, int $storeId): ?Customer
+    private function customerFor(?int $customerId, int $due, int $storeId, bool $skipLimit = false): ?Customer
     {
         if ($customerId === null) {
             if ($due > 0) {
@@ -553,7 +553,8 @@ class SaleService
             throw ValidationException::withMessages(['customer_id' => 'That customer is not available.']);
         }
 
-        if ($due > 0) {
+        // A proforma turned into a sale was already agreed with the customer, so it is not held back by their credit limit.
+        if ($due > 0 && ! $skipLimit) {
             $owing = Customer::outstanding([$customer->id])[$customer->id] ?? 0;
 
             if ($owing + $due > $customer->credit_limit) {
