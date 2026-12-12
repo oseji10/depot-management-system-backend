@@ -112,8 +112,8 @@ class OvertimeController extends Controller
         $rate = $typed ?? ($employee->overtime_rate ?: null) ?? ($employee->grade?->overtime_rate ?: null);
         abort_unless($rate && $rate > 0, 422, "Put {$employee->name} on a staff grade with an overtime rate, or type a rate.");
 
-        // The grade says whether its rate is per hour or per day; a typed or personal rate follows what was sent.
-        $basis = $data['basis'] ?? ($typed === null && ! $employee->overtime_rate && $employee->grade ? $employee->grade->overtime_basis : 'hour');
+        // Overtime is paid by the day (one day per date worked). Per hour only when a client asks for it explicitly.
+        $basis = $data['basis'] ?? 'day';
         // Per day: the date worked is the day paid (one entry per person per date). Per hour: the hours are needed.
         if ($basis === 'day') {
             $qty = 1.0;

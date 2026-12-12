@@ -64,9 +64,13 @@ class User extends Authenticatable
         return $this->belongsTo(Store::class);
     }
 
+    /**
+     * The branch the login belongs to. Always found, whichever branch is picked in the switcher: otherwise a login with
+     * several branches that picked another one looked "disabled" and was signed out.
+     */
     public function branch(): BelongsTo
     {
-        return $this->belongsTo(Branch::class);
+        return $this->belongsTo(Branch::class)->withoutGlobalScope(\App\Support\Tenancy\BranchScope::class);
     }
 
     /** Every branch this login may work in (their main branch included). */

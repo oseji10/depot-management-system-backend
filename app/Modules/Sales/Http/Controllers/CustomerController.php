@@ -39,13 +39,14 @@ class CustomerController extends Controller
         $ids = $paginator->getCollection()->pluck('id')->all();
         $owing = Customer::outstanding($ids);
         $stats = $ids === [] ? collect() : DB::table('sales')->whereIn('customer_id', $ids)->where('status', 'completed')
-            ->groupBy('customer_id')->selectRaw('customer_id, COUNT(*) AS orders, MAX(sold_at) AS last_sale_at')->get()->keyBy('customer_id');
+            ->groupBy('customer_id')->selectRaw('customer_id, COUNT(*) AS orders, MAX(sold_at) AS last_sale_at, SUM(total) - SUM(returned_total) AS spent')->get()->keyBy('customer_id');
 
         $paginator->setCollection($paginator->getCollection()->map(fn ($c) => [
             ...$c->toArray(),
             'outstanding' => $owing[$c->id] ?? 0,
             'orders_count' => (int) ($stats[$c->id]->orders ?? 0),
             'last_sale_at' => $stats[$c->id]->last_sale_at ?? null,
+            'spent' => (int) ($stats[$c->id]->spent ?? 0),
         ]));
 
         return response()->json($paginator);
@@ -54,8 +55,17 @@ class CustomerController extends Controller
     public function show(int $id): JsonResponse
     {
         $customer = Customer::findOrFail($id);
+        // What they have bought with us so far, less what they brought back on credit notes.
+        $bought = DB::table('sales')->where('customer_id', $customer->id)->where('status', 'completed')
+            ->selectRaw('COALESCE(SUM(total), 0) AS total, COALESCE(SUM(returned_total), 0) AS returned, MIN(sold_at) AS first_at, MAX(sold_at) AS last_at')->first();
 
-        return response()->json([...$customer->toArray(), 'outstanding' => Customer::outstanding([$customer->id])[$customer->id] ?? 0]);
+        return response()->json([
+            ...$customer->toArray(),
+            'outstanding' => Customer::outstanding([$customer->id])[$customer->id] ?? 0,
+            'spent' => (int) $bought->total - (int) $bought->returned,
+            'first_sale_at' => $bought->first_at, 'last_sale_at' => $bought->last_at,
+            'group_ids' => DB::table('customer_group_members')->where('customer_id', $customer->id)->pluck('customer_group_id')->map(fn ($v) => (int) $v)->values(),
+        ]);
     }
 
     public function store(Request $request): JsonResponse
@@ -95,7 +105,19 @@ class CustomerController extends Controller
     {
         $customer = Customer::findOrFail($id);
         $this->splitLegacyName($request);
-        $customer->update(collect($request->validate($this->rules($customer->store_id, $customer)))->except('group_ids')->all());
+        $data = $request->validate($this->rules($customer->store_id, $customer));
+
+        DB::transaction(function () use ($customer, $data, $request) {
+            $customer->update(collect($data)->except('group_ids')->all());
+
+            // The route, area or segment picked on the form replaces the ones they were in (only when the form sends them).
+            if ($request->has('group_ids')) {
+                DB::table('customer_group_members')->where('customer_id', $customer->id)->delete();
+                foreach (CustomerGroup::whereIn('id', $data['group_ids'] ?? [])->pluck('id') as $groupId) {
+                    DB::table('customer_group_members')->insert(['customer_group_id' => $groupId, 'customer_id' => $customer->id, 'created_at' => now()]);
+                }
+            }
+        });
 
         return response()->json($customer);
     }
