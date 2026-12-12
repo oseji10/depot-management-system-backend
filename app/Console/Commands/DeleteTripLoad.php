@@ -102,8 +102,7 @@ class DeleteTripLoad extends Command
                 // Off the van, but never below what the rest of the trip still has on it: if the test stock was already
                 // cleared away, only the real loads' stock is left there and it must stay.
                 $tlNow = DB::table('trip_lines')->where('trip_id', $trip->id)->where('product_id', $line->product_id)->first();
-                $soldNow = (int) DB::table('sale_lines')->join('sales', 'sales.id', '=', 'sale_lines.sale_id')->where('sales.trip_id', $trip->id)
-                    ->where('sales.status', 'completed')->where('sale_lines.product_id', $line->product_id)->sum(DB::raw('sale_lines.quantity * sale_lines.factor'));
+                $soldNow = (int) (\App\Modules\FieldSales\Services\TripService::soldOnTrip($trip->id, $trip->van_warehouse_id, [$line->product_id])[$line->product_id]->units ?? 0);
                 $keep = $tlNow ? max(0, (int) $tlNow->issued - $qty - $soldNow - (int) $tlNow->returned - (int) $tlNow->damaged - (int) $tlNow->shortage) : 0;
                 $onVan = (int) DB::table('stock_balances')->where('warehouse_id', $trip->van_warehouse_id)->where('product_id', $line->product_id)->where('status', 'saleable')->value('quantity');
                 $target = max($onVan - $qty, min($onVan, $keep));

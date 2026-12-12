@@ -56,6 +56,8 @@ class SaleController extends Controller
             'collected' => (int) (clone $done)->sum('amount_paid'),
             'outstanding' => (int) (clone $done)->sum('balance_due'),
             'discounts' => (int) (clone $done)->sum('discount_total'),
+            // Goods brought back on these sales (credit notes): "Total sales" less this is what the customers kept.
+            'returned' => (int) (clone $done)->sum('returned_total'),
         ]);
     }
 

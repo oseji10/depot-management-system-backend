@@ -13,7 +13,7 @@ use Illuminate\Validation\Rule;
 
 class SaleReturnController extends Controller
 {
-    private const WITH = ['sale:id,number,sold_at', 'customer:id,name,phone', 'creator:id,name', 'lines.product:id,name,sku', 'lines.unit:id,name'];
+    private const WITH = ['sale:id,number,sold_at', 'customer:id,name,phone', 'creator:id,name', 'lines.product:id,name,sku', 'lines.unit:id,name', 'warehouse:id,name,type'];
 
     public function __construct(private ReturnService $service)
     {

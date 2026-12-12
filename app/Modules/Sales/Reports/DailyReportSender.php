@@ -197,6 +197,7 @@ class DailyReportSender
         $r = $this->report->build($storeId, $date);
         $pdf = $this->pdf($r);
         $sent = [];
+        $failed = [];
 
         foreach ($to as $email) {
             try {
@@ -205,12 +206,15 @@ class DailyReportSender
             } catch (\Throwable $e) {
                 report($e);
                 \Log::error("Daily report to {$email} failed: ".$e->getMessage());
+                $failed[] = ['email' => $email, 'reason' => mb_substr($e->getMessage(), 0, 300)];
             }
         }
 
-        if ($mark && $sent !== []) {
-            $this->save($storeId, ['last_sent' => $date]);
-        }
+        // Kept so the page can show who it reached and who it didn't, and why.
+        $this->save($storeId, [
+            'last_run' => ['at' => now()->toIso8601String(), 'date' => $date, 'automatic' => $mark, 'sent' => $sent, 'failed' => $failed],
+            ...($mark && $sent !== [] ? ['last_sent' => $date] : []),
+        ]);
 
         return $sent;
     }

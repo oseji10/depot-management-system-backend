@@ -31,6 +31,12 @@ class SaleReturn extends Model
         return $this->belongsTo(Customer::class);
     }
 
+    /** Where the returned goods were put back: the shop or van they came from, or the branch's main warehouse. */
+    public function warehouse(): BelongsTo
+    {
+        return $this->belongsTo(\App\Modules\Organization\Models\Warehouse::class)->withoutGlobalScopes();
+    }
+
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');

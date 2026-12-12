@@ -37,6 +37,34 @@ class TripService
     {
     }
 
+    /**
+     * What the trip has sold, per product, less what customers handed back onto the van while it was out (a return on
+     * a trip sale made while the trip is open puts the goods back on the van). Base units and kobo.
+     *
+     * @return \Illuminate\Support\Collection<int, object{units: int, revenue: int, back: int}>
+     */
+    public static function soldOnTrip(int $tripId, ?int $vanWarehouseId, ?array $productIds = null): \Illuminate\Support\Collection
+    {
+        $sold = DB::table('sale_lines')->join('sales', 'sales.id', '=', 'sale_lines.sale_id')
+            ->where('sales.trip_id', $tripId)->where('sales.status', 'completed')
+            ->when($productIds !== null, fn ($q) => $q->whereIn('sale_lines.product_id', $productIds))
+            ->groupBy('sale_lines.product_id')
+            ->selectRaw('sale_lines.product_id, SUM(sale_lines.quantity * sale_lines.factor) AS units, SUM(sale_lines.line_total) AS revenue')
+            ->get()->keyBy('product_id');
+
+        $back = $vanWarehouseId ? DB::table('sale_return_lines as l')->join('sale_returns as r', 'r.id', '=', 'l.sale_return_id')->join('sales as s', 's.id', '=', 'r.sale_id')
+            ->where('s.trip_id', $tripId)->where('r.warehouse_id', $vanWarehouseId)
+            ->when($productIds !== null, fn ($q) => $q->whereIn('l.product_id', $productIds))
+            ->groupBy('l.product_id')->selectRaw('l.product_id, SUM(l.quantity * l.factor) AS units, SUM(l.line_total) AS value')
+            ->get()->keyBy('product_id') : collect();
+
+        return $sold->keys()->merge($back->keys())->unique()->mapWithKeys(fn ($id) => [(int) $id => (object) [
+            'units' => max(0, (int) ($sold[$id]->units ?? 0) - (int) ($back[$id]->units ?? 0)),
+            'revenue' => (int) ($sold[$id]->revenue ?? 0) - (int) ($back[$id]->value ?? 0),
+            'back' => (int) ($back[$id]->units ?? 0),
+        ]]);
+    }
+
     /** Creates the van salesman's login and their van in one step. */
     public function createRep(array $data, int $storeId): User
     {
@@ -254,10 +282,7 @@ class TripService
             }
 
             $base = $this->toBaseUnits($lines, 'lines');
-            $sold = DB::table('sale_lines')->join('sales', 'sales.id', '=', 'sale_lines.sale_id')
-                ->where('sales.trip_id', $trip->id)->where('sales.status', 'completed')->whereIn('sale_lines.product_id', array_keys($base))
-                ->groupBy('sale_lines.product_id')->selectRaw('sale_lines.product_id, SUM(sale_lines.quantity * sale_lines.factor) AS units')
-                ->pluck('units', 'product_id');
+            $sold = self::soldOnTrip($trip->id, $trip->van_warehouse_id, array_keys($base))->map(fn ($r) => $r->units);
 
             $load = TripLoad::create([
                 'store_id' => $trip->store_id, 'trip_id' => $trip->id, 'kind' => 'unload', 'warehouse_id' => $to->id,
@@ -366,8 +391,16 @@ class TripService
             ->when($trip->closed_at, fn ($q, $at) => $q->where('paid_at', '<=', $at))
             ->sum('amount');
 
-        // Running costs come out of the driver's imprest, never out of the sales they collect.
-        return $collected;
+        // Running costs come out of the driver's imprest, never out of the sales they collect. Cash handed back to a
+        // customer for goods returned onto the van came out of the van salesman's takings.
+        return $collected - $this->cashRefunded($trip);
+    }
+
+    /** Cash paid back to customers for goods returned onto this trip's van. */
+    public function cashRefunded(Trip $trip): int
+    {
+        return (int) DB::table('sale_returns as r')->join('sales as s', 's.id', '=', 'r.sale_id')
+            ->where('s.trip_id', $trip->id)->where('r.warehouse_id', $trip->van_warehouse_id)->where('r.refund_method', 'cash')->sum('r.refunded');
     }
 
     private function imprestBlock(Trip $trip): array
@@ -408,11 +441,8 @@ class TripService
     {
         $trip->loadMissing(['rep:id,name,phone', 'van:id,name', 'vehicle:id,reg_no,nickname,type', 'terminal:id,name,provider']);
 
-        $sold = DB::table('sale_lines')->join('sales', 'sales.id', '=', 'sale_lines.sale_id')
-            ->where('sales.trip_id', $trip->id)->where('sales.status', 'completed')
-            ->groupBy('sale_lines.product_id')
-            ->selectRaw('sale_lines.product_id, SUM(sale_lines.quantity * sale_lines.factor) as units, SUM(sale_lines.line_total) as revenue')
-            ->get()->keyBy('product_id');
+        // Sold, less anything customers handed back onto the van: that stock is on the van again.
+        $sold = self::soldOnTrip($trip->id, $trip->van_warehouse_id);
 
         $tripLines = TripLine::with('product:id,name,sku,size_label,sells_single')->where('trip_id', $trip->id)->get();
 
@@ -435,7 +465,7 @@ class TripService
                 // Every variation, biggest first, so stock reads "3 Larges + 1 Small" and can be counted back in them.
                 'packs' => $all->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit?->name, 'factor' => $u->factor, 'unit_id' => $u->unit_id], $reg))->all(),
                 'base_sold' => $all->isEmpty() || (bool) ($l->product?->sells_single ?? true),
-                'issued' => $l->issued, 'sold' => $units, 'revenue' => (int) ($sold[$l->product_id]->revenue ?? 0),
+                'issued' => $l->issued, 'sold' => $units, 'revenue' => (int) ($sold[$l->product_id]->revenue ?? 0), 'customer_returns' => (int) ($sold[$l->product_id]->back ?? 0),
                 'returned' => $l->returned, 'damaged' => $l->damaged, 'shortage' => $l->shortage,
                 'with_rep' => max(0, $l->issued - $units - $l->returned - $l->damaged - $l->shortage),
             ];
@@ -459,6 +489,8 @@ class TripService
             ],
             'money' => [
                 'orders' => $done->count(), 'sales' => (int) $done->sum('total'), 'collected' => (int) $done->sum('amount_paid'),
+                // Goods customers brought back on this trip's sales, and the cash handed back to them from the van.
+                'returned' => (int) $done->sum('returned_total'), 'cash_refunded' => $this->cashRefunded($trip),
                 'on_credit' => (int) $done->sum('balance_due'),
                 'cash' => (int) ($methods['cash'] ?? 0), 'transfer' => (int) ($methods['transfer'] ?? 0), 'pos' => (int) ($methods['pos'] ?? 0),
                 'cash_spent' => $trip->isOpen() ? $this->cashSpent($trip) : (int) Expense::withoutGlobalScopes()->where('trip_id', $trip->id)->where('method', 'cash')->where('status', 'posted')->sum('amount'),

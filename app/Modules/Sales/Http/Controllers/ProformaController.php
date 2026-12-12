@@ -54,12 +54,22 @@ class ProformaController extends Controller
 
         $products = Product::where('is_active', true)->with(['units' => fn ($q) => $q->where('is_active', true)->orderBy('factor'), 'units.unit:id,name'])->orderBy('name')->get();
 
-        $rows = $products->map(fn (Product $p) => [
-            'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'size_label' => $p->size_label,
-            'units' => $p->units->filter(fn ($u) => isset($effective[$u->id]))->map(fn ($u) => [
-                'unit_id' => $u->unit_id, 'name' => $u->unit?->name, 'factor' => $u->factor, 'price' => Money::kobo($effective[$u->id]['price']),
-            ])->values(),
-        ])->filter(fn ($p) => $p['units']->isNotEmpty())->values();
+        $rows = $products->map(function (Product $p) use ($effective) {
+            // Only the ways the product is really sold, biggest first (a Full crate is the usual way). The hidden
+            // counting unit (pieces) is never offered when the product has a variation to quote in.
+            $units = $p->units->filter(fn ($u) => isset($effective[$u->id]) && $p->sells($u))->sortByDesc('factor')->values();
+            $named = $units->reject(fn ($u) => \App\Support\Qty::isPiece($u->unit?->name));
+            if ($named->isNotEmpty()) {
+                $units = $named->values();
+            }
+
+            return [
+                'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'size_label' => $p->size_label,
+                'units' => $units->map(fn ($u) => [
+                    'unit_id' => $u->unit_id, 'name' => \App\Support\Qty::isPiece($u->unit?->name) ? '' : $u->unit?->name, 'factor' => $u->factor, 'price' => Money::kobo($effective[$u->id]['price']),
+                ])->values(),
+            ];
+        })->filter(fn ($p) => $p['units']->isNotEmpty())->values();
 
         return response()->json(['data' => $rows]);
     }
@@ -217,7 +227,8 @@ class ProformaController extends Controller
 
             $lines[] = [
                 'product_id' => $product->id, 'unit_id' => $l['unit_id'], 'factor' => $unit->factor, 'quantity' => $l['quantity'],
-                'description' => trim($product->name.($product->size_label ? ' '.$product->size_label : '').' · '.($unit->unit?->name ?? '')),
+                // "RGB Coke 50cl · FULL CRATE"; never "· pc" for the hidden counting unit.
+                'description' => trim($product->name.($product->size_label ? ' '.$product->size_label : '').(\App\Support\Qty::isPiece($unit->unit?->name) ? '' : ' · '.$unit->unit->name)),
                 'unit_price' => $l['unit_price'], 'list_price' => $list, 'line_total' => $l['unit_price'] * $l['quantity'],
             ];
         }

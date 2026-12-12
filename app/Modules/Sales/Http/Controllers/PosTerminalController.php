@@ -110,13 +110,20 @@ class PosTerminalController extends Controller
         return response()->json([
             'terminal' => $terminal->load(self::WITH), 'from' => $from, 'to' => $to, 'days' => $days,
             'total' => (int) (clone $q)->sum('amount'), 'payments' => $page,
+            'card' => ['count' => (clone $q)->where('method', 'pos')->count(), 'total' => (int) (clone $q)->where('method', 'pos')->sum('amount')],
+            'transfer' => ['count' => (clone $q)->where('method', 'transfer')->count(), 'total' => (int) (clone $q)->where('method', 'transfer')->sum('amount')],
         ]);
     }
 
-    /** Live (not voided) card payments in the period. */
+    /**
+     * Live (not voided) money taken on a terminal in the period: card payments, and bank transfers the customer sent
+     * to the machine's own account. Both settle into the same account, so both are ticked off against its statement.
+     */
     private function payments(string $from, string $to)
     {
-        return SalePayment::query()->where('method', 'pos')->whereNull('voided_at')
+        return SalePayment::query()
+            ->where(fn ($q) => $q->where('method', 'pos')->orWhere(fn ($t) => $t->where('method', 'transfer')->where('transfer_to', 'pos')))
+            ->whereNull('voided_at')
             ->whereDate('paid_at', '>=', $from)->whereDate('paid_at', '<=', $to);
     }
 

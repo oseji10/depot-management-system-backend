@@ -32,8 +32,7 @@ class FixVanStock extends Command
             return self::FAILURE;
         }
 
-        $sold = DB::table('sale_lines')->join('sales', 'sales.id', '=', 'sale_lines.sale_id')->where('sales.trip_id', $trip->id)->where('sales.status', 'completed')
-            ->groupBy('sale_lines.product_id')->selectRaw('sale_lines.product_id, SUM(sale_lines.quantity * sale_lines.factor) AS units')->pluck('units', 'product_id');
+        $sold = \App\Modules\FieldSales\Services\TripService::soldOnTrip($trip->id, $trip->van_warehouse_id)->map(fn ($r) => $r->units);
         $rows = [];
         $short = [];
         foreach (DB::table('trip_lines')->where('trip_id', $trip->id)->get() as $l) {

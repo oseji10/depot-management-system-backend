@@ -9,6 +9,7 @@ use App\Support\Tenancy\AccessScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\Rule;
 
 /** Settings for the automatic daily sales report, a test send, and the PDF for any day. */
@@ -22,15 +23,27 @@ class DailyReportController extends Controller
     {
         $storeId = $this->access->requireStoreId();
         $members = DB::table('user_stores')->where('store_id', $storeId)->pluck('user_id');
+        $settings = $this->sender->settings($storeId);
+        $users = DB::table('users')->whereIn('id', $members)->where('is_active', true)->whereNotNull('email')->orderBy('name')->get(['id', 'name', 'email']);
+        // Each person's roles here, so the page can show who a ticked role already covers.
+        $roleIds = DB::table('model_has_roles')->whereIn('model_id', $users->pluck('id'))->where('model_type', 'like', '%User')
+            ->whereIn('role_id', DB::table('roles')->where('store_id', $storeId)->select('id'))->get(['model_id', 'role_id'])->groupBy('model_id');
+        $ownerRoles = DB::table('roles')->where('store_id', $storeId)
+            ->where(fn ($q) => Schema::hasColumn('roles', 'system_key') ? $q->where('system_key', 'owner')->orWhere('name', 'Owner') : $q->where('name', 'Owner'))->pluck('id')->all();
 
         return response()->json([
-            'settings' => collect($this->sender->settings($storeId))->except('last_sent')->all(),
-            'last_sent' => $this->sender->settings($storeId)['last_sent'],
+            'settings' => collect($settings)->except(['last_sent', 'last_run'])->all(),
+            'last_sent' => $settings['last_sent'],
+            'last_run' => $settings['last_run'] ?? null,
             'recipients' => $this->sender->recipients($storeId),
             'pdf_ready' => class_exists(\Dompdf\Dompdf::class),
             'timezone' => DB::table('stores')->where('id', $storeId)->value('timezone') ?: 'Africa/Lagos',
             'roles' => DB::table('roles')->where('store_id', $storeId)->orderBy('name')->get(['id', 'name']),
-            'users' => DB::table('users')->whereIn('id', $members)->where('is_active', true)->whereNotNull('email')->orderBy('name')->get(['id', 'name', 'email']),
+            'users' => $users->map(function ($u) use ($roleIds, $ownerRoles) {
+                $ids = collect($roleIds[$u->id] ?? [])->pluck('role_id')->map(fn ($v) => (int) $v)->values()->all();
+
+                return ['id' => $u->id, 'name' => $u->name, 'email' => $u->email, 'role_ids' => $ids, 'owner' => array_intersect($ids, $ownerRoles) !== []];
+            })->values(),
         ]);
     }
 
@@ -61,10 +74,13 @@ class DailyReportController extends Controller
 
         $to = ($data['only_me'] ?? false) ? [$request->user()->email] : null;
         $sent = $this->sender->send($storeId, $data['date'] ?? null, $to, false);
+        $failed = $this->sender->settings($storeId)['last_run']['failed'] ?? [];
 
-        abort_if($sent === [], 422, $to ? 'The email could not be sent. Check the mail settings.' : 'Nobody is set to receive the report, or the emails could not be sent.');
+        if ($sent === []) {
+            abort(422, $failed ? 'The email could not be sent: '.$failed[0]['reason'] : 'Nobody is set to receive the report.');
+        }
 
-        return response()->json(['sent_to' => $sent]);
+        return response()->json(['sent_to' => $sent, 'failed' => $failed]);
     }
 
     /** Dry run: what would happen now and who would get it. Nothing is sent. */
