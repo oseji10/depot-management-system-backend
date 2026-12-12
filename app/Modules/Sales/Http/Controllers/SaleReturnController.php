@@ -51,7 +51,86 @@ class SaleReturnController extends Controller
         return response()->json([
             'open' => (clone $open)->count(),
             'owed' => (int) (clone $open)->sum(DB::raw(self::OPEN)),
-            'settled_this_month' => (int) CreditNoteSettlement::where('settled_at', '>=', now()->startOfMonth())->sum('amount'),
+            // Everything given back this month: paid back at the counter, taken off what customers owed, and settled later.
+            'settled_this_month' => $this->settledSince(now($this->tz())->startOfMonth()->setTimezone(config('app.timezone', 'UTC'))),
+        ]);
+    }
+
+    private function settledSince(\DateTimeInterface $from): int
+    {
+        $atIssue = SaleReturn::query()->where('returned_at', '>=', $from)->selectRaw('COALESCE(SUM(refunded + applied_to_balance), 0) AS v')->value('v');
+
+        return (int) $atIssue + (int) CreditNoteSettlement::where('settled_at', '>=', $from)->sum('amount');
+    }
+
+    private function tz(): string
+    {
+        return DB::table('stores')->where('id', app(\App\Support\Tenancy\AccessScope::class)->requireStoreId())->value('timezone') ?: 'Africa/Lagos';
+    }
+
+    /**
+     * Returns over a period: how many and how much, against the period before and against sales; how the value went back
+     * to customers; and which products, reasons, customers and staff they come from. Money in kobo.
+     */
+    public function analytics(Request $request): JsonResponse
+    {
+        $data = $request->validate(['from' => ['nullable', 'date_format:Y-m-d'], 'to' => ['nullable', 'date_format:Y-m-d', 'after_or_equal:from']]);
+        $tz = $this->tz();
+        $db = config('app.timezone', 'UTC');
+        $today = \Carbon\CarbonImmutable::now($tz)->startOfDay();
+        $start = isset($data['from']) ? \Carbon\CarbonImmutable::createFromFormat('Y-m-d', $data['from'], $tz)->startOfDay() : $today->startOfMonth();
+        $end = isset($data['to']) ? \Carbon\CarbonImmutable::createFromFormat('Y-m-d', $data['to'], $tz)->startOfDay() : $today;
+        $days = (int) $start->diffInDays($end) + 1;
+        abort_if($days > 400, 422, 'Pick a period of about a year or less.');
+        [$from, $to] = [$start->setTimezone($db), $end->addDay()->setTimezone($db)];
+        [$pFrom, $pTo] = [$start->subDays($days)->setTimezone($db), $from];
+
+        $notes = fn ($a, $b) => SaleReturn::query()->where('returned_at', '>=', $a)->where('returned_at', '<', $b);
+        $now = $notes($from, $to)->selectRaw('COUNT(*) AS n, COALESCE(SUM(total),0) AS value, COALESCE(SUM(refunded),0) AS refunded, COALESCE(SUM(applied_to_balance),0) AS applied, COALESCE(SUM(exchange_credit),0) AS exchange, COALESCE(SUM('.self::OPEN.'),0) AS open')->first();
+        $before = $notes($pFrom, $pTo)->selectRaw('COUNT(*) AS n, COALESCE(SUM(total),0) AS value')->first();
+        $ids = $notes($from, $to)->pluck('id');
+        $later = CreditNoteSettlement::whereIn('sale_return_id', $ids)->groupBy('method')->selectRaw('method, SUM(amount) AS v')->pluck('v', 'method');
+        $sales = (int) \App\Modules\Sales\Models\Sale::query()->where('status', 'completed')->where('sold_at', '>=', $from)->where('sold_at', '<', $to)->sum('total');
+
+        // Value per day, or per month for long periods.
+        $monthly = $days > 62;
+        $series = [];
+        for ($d = $start; $d <= $end; $d = $monthly ? $d->addMonth()->startOfMonth() : $d->addDay()) {
+            $series[$monthly ? $d->format('Y-m') : $d->toDateString()] = 0;
+        }
+        foreach ($notes($from, $to)->get(['returned_at', 'total']) as $r) {
+            $k = \Carbon\CarbonImmutable::parse($r->returned_at)->setTimezone($tz)->format($monthly ? 'Y-m' : 'Y-m-d');
+            if (isset($series[$k])) {
+                $series[$k] += (int) $r->total;
+            }
+        }
+
+        $lines = DB::table('sale_return_lines as l')->join('products as p', 'p.id', '=', 'l.product_id')->whereIn('l.sale_return_id', $ids)
+            ->groupBy('p.id', 'p.name')->selectRaw('p.id, p.name, SUM(l.quantity * l.factor) AS base, SUM(l.line_total) AS value')->orderByDesc('value')->limit(8)->get();
+        $models = \App\Modules\Catalogue\Models\Product::withoutGlobalScopes()->with('units.unit')->whereIn('id', $lines->pluck('id'))->get()->keyBy('id');
+
+        $top = fn ($rows) => $rows->map(fn ($r) => ['label' => $r->label ?: '–', 'value' => (int) $r->value, 'count' => (int) $r->n])->values();
+
+        return response()->json([
+            'from' => $start->toDateString(), 'to' => $end->toDateString(), 'days' => $days, 'monthly' => $monthly,
+            'issued' => ['count' => (int) $now->n, 'value' => (int) $now->value],
+            'previous' => ['count' => (int) $before->n, 'value' => (int) $before->value],
+            'sales' => $sales,
+            'return_rate' => $sales > 0 ? round((int) $now->value / $sales * 100, 1) : null,
+            'given_back' => [
+                ['key' => 'refunded', 'label' => 'Refunded', 'value' => (int) $now->refunded],
+                ['key' => 'applied', 'label' => 'Off their debt', 'value' => (int) $now->applied],
+                ['key' => 'later_money', 'label' => 'Refunded later', 'value' => (int) ($later['cash'] ?? 0) + (int) ($later['transfer'] ?? 0)],
+                ['key' => 'later_sale', 'label' => 'Used on a sale', 'value' => (int) ($later['sale'] ?? 0)],
+                ['key' => 'open', 'label' => 'Still owed', 'value' => (int) $now->open],
+            ],
+            'series' => collect($series)->map(fn ($v, $k) => ['date' => $k, 'value' => $v])->values(),
+            'products' => $lines->map(fn ($r) => ['name' => $r->name, 'qty' => ($p = $models->get($r->id)) ? \App\Support\Qty::text($p, (int) $r->base, true) : number_format((int) $r->base), 'value' => (int) $r->value])->values(),
+            'reasons' => $top($notes($from, $to)->groupByRaw('LOWER(TRIM(reason))')->selectRaw('MIN(reason) AS label, COUNT(*) AS n, SUM(total) AS value')->orderByDesc('value')->limit(6)->get()),
+            'customers' => $top($notes($from, $to)->leftJoin('customers as c', 'c.id', '=', 'sale_returns.customer_id')->groupBy('c.id', 'c.name')
+                ->selectRaw("COALESCE(c.name, 'Walk-in') AS label, COUNT(*) AS n, SUM(sale_returns.total) AS value")->orderByDesc('value')->limit(6)->get()),
+            'staff' => $top($notes($from, $to)->join('users as u', 'u.id', '=', 'sale_returns.created_by')->groupBy('u.id', 'u.name')
+                ->selectRaw('u.name AS label, COUNT(*) AS n, SUM(sale_returns.total) AS value')->orderByDesc('value')->limit(6)->get()),
         ]);
     }
 

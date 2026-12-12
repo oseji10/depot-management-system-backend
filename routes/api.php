@@ -297,6 +297,7 @@ Route::prefix('v1')->group(function () {
         Route::post('sales/{id}/payments', [SaleController::class, 'pay'])->middleware('can:sales.create');
         Route::get('returns', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'index'])->middleware('can:sales.view');
         Route::get('returns/summary', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'summary'])->middleware('can:sales.view');
+        Route::get('returns/analytics', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'analytics'])->middleware('can:sales.view');
         Route::get('returns/{id}', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'show'])->middleware('can:sales.view');
         Route::post('returns/{id}/settle', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'settle'])->middleware('can:sales.refund');
         Route::get('sales/{id}/returnable', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'returnable'])->middleware('can:sales.refund');
