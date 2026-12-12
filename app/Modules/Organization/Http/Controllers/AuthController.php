@@ -88,10 +88,16 @@ class AuthController extends Controller
         app(PermissionRegistrar::class)->setPermissionsTeamId($user->store_id);
         $user->unsetRelation('roles')->unsetRelation('permissions');
 
+        // A platform admin working in a business they picked in the switcher sees that business: its name, logo and
+        // contacts go on every receipt and proforma they print, never the platform's own. They keep every menu.
+        $picked = $user->is_super_admin ? app(\App\Support\Tenancy\AccessScope::class)->storeId() : null;
+        $store = $picked ? (\App\Modules\Organization\Models\Store::withoutGlobalScopes()->find($picked) ?? $user->store) : $user->store;
+        $storeId = $store?->id;
+
         return [
             'user' => $user->only(['id', 'name', 'email', 'phone', 'is_super_admin', 'store_id', 'branch_id']),
-            'store' => $user->store ? [...$user->store->only(['id', 'name', 'slug', 'currency', 'timezone', 'logo_url', 'address', 'phone', 'email']), 'disabled_menus' => $user->store->settings['disabled_menus'] ?? []] : null,
-            'subscription' => $user->store_id ? app(\App\Modules\Organization\Services\SubscriptionService::class)->state($user->store_id) : null,
+            'store' => $store ? [...$store->only(['id', 'name', 'slug', 'currency', 'timezone', 'logo_url', 'address', 'phone', 'email']), 'disabled_menus' => $user->is_super_admin ? [] : ($store->settings['disabled_menus'] ?? [])] : null,
+            'subscription' => $storeId ? app(\App\Modules\Organization\Services\SubscriptionService::class)->state($storeId) : null,
             'branch' => $user->branch?->only(['id', 'name', 'code']),
             'branches' => $user->branch_id && ! $user->is_super_admin
                 ? \Illuminate\Support\Facades\DB::table('branches')->whereIn('id', app(\App\Support\Tenancy\AccessScope::class)->allowedBranches($user))->orderBy('name')->get(['id', 'name'])

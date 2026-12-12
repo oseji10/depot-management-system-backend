@@ -35,6 +35,8 @@ class SaleReturnController extends Controller
             ->when($request->query('search'), fn ($q, $s) => $q->where(fn ($w) => $w->where('number', 'like', "%{$s}%")
                 ->orWhereHas('customer', fn ($c) => $c->where('name', 'like', "%{$s}%")->orWhere('phone', 'like', "%{$s}%"))
                 ->orWhereHas('sale', fn ($c) => $c->where('number', 'like', "%{$s}%"))))
+            // On the Credit notes page, the ones still owing the customer come first.
+            ->when($request->query('sort') === 'open_first', fn ($q) => $q->orderByRaw('CASE WHEN '.self::OPEN.' > 0 THEN 0 ELSE 1 END'))
             ->orderByDesc('returned_at')->orderByDesc('id')
             ->paginate(min((int) $request->query('per_page', 25), 100));
 
