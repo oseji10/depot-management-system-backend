@@ -73,12 +73,14 @@ class ReturnService
             $refund = $total - $applied;
             $method = $data['refund_method'] ?? null;
 
-            if ($refund > 0 && ! in_array($method, ['cash', 'transfer', 'exchange'], true)) {
-                throw ValidationException::withMessages(['refund_method' => sprintf('%s must be handed back. Choose cash, transfer or exchange.', number_format($refund / 100, 2))]);
+            if ($refund > 0 && ! in_array($method, ['cash', 'transfer', 'exchange', 'later'], true)) {
+                throw ValidationException::withMessages(['refund_method' => sprintf('%s must be handed back. Choose cash, transfer, exchange or pay back later.', number_format($refund / 100, 2))]);
             }
 
             // An exchange hands no money back: the value stays as credit on the customer's account for the replacement goods.
+            // "Later" hands nothing back yet either: the credit note stays open until it is settled on the Credit notes page.
             $exchange = $refund > 0 && $method === 'exchange';
+            $later = $refund > 0 && $method === 'later';
             $warehouse = $this->shelf($sale);
             $status = ($data['restock_status'] ?? 'saleable') === 'damaged' ? 'damaged' : 'saleable';
 
@@ -86,7 +88,7 @@ class ReturnService
                 'store_id' => $sale->store_id, 'branch_id' => $sale->branch_id, 'warehouse_id' => $warehouse->id, 'sale_id' => $sale->id,
                 'customer_id' => $sale->customer_id, 'number' => $this->numbers->next($sale->store_id, 'CN'), 'returned_at' => now(),
                 'reason' => $data['reason'], 'restock_status' => $status, 'total' => $total, 'cogs_back' => $cogs,
-                'applied_to_balance' => $applied, 'refunded' => $exchange ? 0 : $refund, 'exchange_credit' => $exchange ? $refund : 0, 'refund_method' => $refund > 0 ? $method : null, 'created_by' => $actor->id,
+                'applied_to_balance' => $applied, 'refunded' => $exchange || $later ? 0 : $refund, 'exchange_credit' => $exchange ? $refund : 0, 'refund_method' => $refund > 0 ? $method : null, 'created_by' => $actor->id,
             ]);
 
             foreach ($picked as $k => [$line, $qty, $value, $cost]) {
@@ -112,6 +114,54 @@ class ReturnService
             ]);
 
             return $return;
+        });
+    }
+
+    /**
+     * Settles all or part of what a credit note still owes the customer: money handed back (cash or transfer), or the
+     * credit used against a sale they still owe on.
+     *
+     * @param  array{method: string, amount: int, account_id?: ?int, sale_id?: ?int, note?: ?string}  $data
+     */
+    public function settle(int $returnId, array $data, User $actor): SaleReturn
+    {
+        return DB::transaction(function () use ($returnId, $data, $actor) {
+            $cn = SaleReturn::lockForUpdate()->findOrFail($returnId);
+            $amount = (int) $data['amount'];
+
+            if ($amount < 1 || $amount > $cn->open_amount) {
+                throw ValidationException::withMessages(['amount' => $cn->open_amount > 0
+                    ? sprintf('Only %s is still open on %s.', number_format($cn->open_amount / 100, 2), $cn->number)
+                    : "{$cn->number} is already settled."]);
+            }
+
+            $sale = null;
+            if ($data['method'] === 'sale') {
+                $sale = Sale::lockForUpdate()->find($data['sale_id'] ?? 0);
+                if (! $sale || $sale->status !== 'completed' || $sale->balance_due <= 0 || ($cn->customer_id && $sale->customer_id !== $cn->customer_id)) {
+                    throw ValidationException::withMessages(['sale_id' => "Choose one of this customer's sales that still has money owed on it."]);
+                }
+                if ($amount > $sale->balance_due) {
+                    throw ValidationException::withMessages(['amount' => sprintf('%s only owes %s.', $sale->number, number_format($sale->balance_due / 100, 2))]);
+                }
+            }
+
+            $settlement = $cn->settlements()->create([
+                'store_id' => $cn->store_id, 'method' => $data['method'], 'amount' => $amount,
+                'account_id' => $data['method'] === 'transfer' ? ($data['account_id'] ?? null) : null, 'sale_id' => $sale?->id,
+                'note' => $data['note'] ?? null, 'created_by' => $actor->id, 'settled_at' => now(),
+            ]);
+            $cn->increment('settled', $amount);
+
+            if ($sale) {
+                // The credit pays down what they owe on that sale; both sides are on their account, so no money moves.
+                $due = $sale->balance_due - $amount;
+                $sale->update(['balance_due' => $due, 'payment_status' => $due === 0 ? 'paid' : ($sale->amount_paid > 0 || $due < $sale->total ? 'partial' : 'unpaid')]);
+            } else {
+                $this->posting->creditNoteSettlement($settlement, $cn, $actor);
+            }
+
+            return $cn->fresh(['settlements']);
         });
     }
 

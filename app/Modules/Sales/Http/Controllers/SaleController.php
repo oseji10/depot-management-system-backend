@@ -24,7 +24,7 @@ class SaleController extends Controller
     public function index(Request $request): JsonResponse
     {
         $rows = $this->filtered($request)
-            ->with(self::WITH)->withCount('lines')
+            ->with(self::WITH)->withCount(['lines', 'returns', 'returns as open_credit_notes' => fn ($q) => $q->whereRaw('(total - applied_to_balance - refunded - settled) > 0')])
             ->orderByDesc('sold_at')->orderByDesc('id')
             ->paginate(min((int) $request->query('per_page', 25), 100));
 
@@ -242,7 +242,7 @@ class SaleController extends Controller
     {
         return $this->visible()->with([
             ...self::WITH, 'lines.product:id,name,sku,size_label', 'lines.unit:id,name',
-            'payments.receiver:id,name', 'payments.terminal:id,name', 'payments.account:id,code,name', 'returns:id,sale_id,number,returned_at,total,applied_to_balance,refunded,exchange_credit,refund_method', 'returns.lines:id,sale_return_id,sale_line_id,quantity',
+            'payments.receiver:id,name', 'payments.terminal:id,name', 'payments.account:id,code,name', 'returns:id,sale_id,number,returned_at,total,applied_to_balance,refunded,exchange_credit,refund_method,settled', 'returns.lines:id,sale_return_id,sale_line_id,quantity',
         ])->findOrFail($id);
     }
 

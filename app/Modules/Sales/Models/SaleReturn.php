@@ -16,9 +16,25 @@ class SaleReturn extends Model
 
     protected $guarded = [];
 
+    protected $appends = ['open_amount'];
+
     protected function casts(): array
     {
         return ['returned_at' => 'datetime'];
+    }
+
+    /**
+     * What the business still owes the customer on this credit note: the value not taken off their balance, not paid
+     * back when it was issued, and not settled since (kept as exchange credit, or "pay back later").
+     */
+    public function getOpenAmountAttribute(): int
+    {
+        return max(0, (int) $this->total - (int) $this->applied_to_balance - (int) $this->refunded - (int) ($this->settled ?? 0));
+    }
+
+    public function settlements(): HasMany
+    {
+        return $this->hasMany(CreditNoteSettlement::class)->orderBy('settled_at')->orderBy('id');
     }
 
     public function sale(): BelongsTo

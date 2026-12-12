@@ -101,6 +101,19 @@ class SalesPosting
         }
     }
 
+    /** Money handed back later on a credit note:  Dr Trade Receivables / Cr Cash on Hand (cash) or the bank account it left from. */
+    public function creditNoteSettlement(\App\Modules\Sales\Models\CreditNoteSettlement $s, SaleReturn $cn, User $actor): void
+    {
+        $this->ledger->post($cn->store_id, [
+            'date' => $s->settled_at->toDateString(), 'branch_id' => $cn->branch_id, 'source' => $s, 'user_id' => $actor->id,
+            'memo' => "Paid back on credit note {$cn->number} ({$s->method})", 'posting_key' => "cnsettle:{$s->id}",
+            'lines' => [
+                ['account' => 'receivables', 'debit' => $s->amount],
+                ['account' => $s->method === 'cash' ? 'cash' : ($s->account_id ? (int) $s->account_id : 'bank'), 'credit' => $s->amount],
+            ],
+        ]);
+    }
+
     /** Cash goes to Cash on Hand; card and transfer to the Bank, unless the card machine has its own account. */
     private function receivingAccount(SalePayment $payment): int|string
     {
