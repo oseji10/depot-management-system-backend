@@ -115,7 +115,8 @@ class RoleController extends Controller
     {
         $actor = request()->user();
 
-        if ($actor->is_super_admin) {
+        // An owner can do everything in their business, including permissions added after the Owner role was set up.
+        if ($actor->is_super_admin || $actor->isOwner()) {
             return;
         }
 
