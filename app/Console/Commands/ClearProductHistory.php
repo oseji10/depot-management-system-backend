@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Schema;
  * Clears the stock and purchase history of products that were only ever used before going live (test loads, opening
  * stock that was later cleared), so they can be deleted. Shows what it would remove first; nothing changes without --force.
  *
- *   php artisan products:clear-history 5452987 5166803           # by SKU (or id): shows what would be removed
+ *   php artisan products:clear-history 5452987 5166803           # by SKU (or id): lists the actual sales and stock, with dates
  *   php artisan products:clear-history 5452987 5166803 --force   # removes it
  *   php artisan products:clear-history 5452987 --force --delete  # removes it and deletes the product
  *
@@ -88,6 +88,11 @@ class ClearProductHistory extends Command
         }
 
         $onHand = Schema::hasTable('stock_balances') ? (int) DB::table('stock_balances')->where('product_id', $product->id)->sum('quantity') : 0;
+
+        // Before anything is removed: the actual records, with their dates, to decide on.
+        if (! $this->option('force')) {
+            $this->details($product);
+        }
 
         if ($blocked) {
             $this->error('  Not cleared: it has money on record.');
@@ -211,6 +216,69 @@ class ClearProductHistory extends Command
                     $this->children[$fk['foreign_table']][] = ['table' => $table, 'column' => $fk['columns'][0]];
                 }
             }
+        }
+    }
+
+    /** The real records behind the counts: sales, returns, quotes, receipts, adjustments, stock movements and stock now. */
+    private function details(object $product): void
+    {
+        $model = \App\Modules\Catalogue\Models\Product::withoutGlobalScopes()->with('units.unit')->find($product->id);
+        $qty = fn ($base) => $model ? \App\Support\Qty::text($model, (int) $base) : number_format((int) $base);
+        $money = fn ($kobo) => number_format(((int) $kobo) / 100, 2);
+        // Times in the business's own time zone; plain dates (receipts, quotes) as they are.
+        $tz = DB::table('stores')->where('id', $product->store_id)->value('timezone') ?: 'Africa/Lagos';
+        $date = fn ($d) => ! $d ? '' : (strlen((string) $d) <= 10 ? (string) $d
+            : \Carbon\CarbonImmutable::parse((string) $d, config('app.timezone', 'UTC'))->setTimezone($tz)->format('Y-m-d H:i'));
+        $wh = fn ($id) => DB::table('warehouses')->where('id', $id)->value('name') ?? "#{$id}";
+
+        $show = function (string $title, array $head, $rows, int $total) {
+            if ($total === 0) {
+                return;
+            }
+            $this->newLine();
+            $this->line("  <comment>{$title}</comment>".($total > count($rows) ? ' (latest '.count($rows)." of {$total})" : " ({$total})"));
+            $this->table($head, $rows);
+        };
+
+        if (Schema::hasTable('sale_lines')) {
+            $q = DB::table('sale_lines as l')->join('sales as s', 's.id', '=', 'l.sale_id')->leftJoin('customers as c', 'c.id', '=', 's.customer_id')->where('l.product_id', $product->id);
+            $show('Sales', ['Sale', 'Date', 'Status', 'Customer', 'Quantity', 'Amount'], (clone $q)->orderByDesc('s.sold_at')->limit(50)
+                ->get(['s.number', 's.sold_at', 's.status', 'c.name', 'l.quantity', 'l.factor', 'l.line_total'])
+                ->map(fn ($r) => [$r->number, $date($r->sold_at), $r->status, $r->name ?? 'Walk-in', $qty($r->quantity * $r->factor), $money($r->line_total)])->all(), (clone $q)->count());
+        }
+        if (Schema::hasTable('sale_return_lines')) {
+            $q = DB::table('sale_return_lines as l')->join('sale_returns as r', 'r.id', '=', 'l.sale_return_id')->where('l.product_id', $product->id);
+            $show('Returns (credit notes)', ['Credit note', 'Date', 'Quantity', 'Amount'], (clone $q)->orderByDesc('r.returned_at')->limit(50)
+                ->get(['r.number', 'r.returned_at', 'l.quantity', 'l.factor', 'l.line_total'])
+                ->map(fn ($r) => [$r->number, $date($r->returned_at), $qty($r->quantity * $r->factor), $money($r->line_total)])->all(), (clone $q)->count());
+        }
+        if (Schema::hasTable('proforma_lines')) {
+            $q = DB::table('proforma_lines as l')->join('proformas as p', 'p.id', '=', 'l.proforma_id')->where('l.product_id', $product->id);
+            $show('Proforma invoices', ['Proforma', 'Date', 'Status', 'For', 'Amount'], (clone $q)->orderByDesc('p.issued_on')->limit(50)
+                ->get(['p.number', 'p.issued_on', 'p.status', 'p.customer_name', 'l.line_total'])
+                ->map(fn ($r) => [$r->number, $date($r->issued_on), $r->status, $r->customer_name, $money($r->line_total)])->all(), (clone $q)->count());
+        }
+        if (Schema::hasTable('goods_receipt_lines')) {
+            $q = DB::table('goods_receipt_lines as l')->join('goods_receipts as g', 'g.id', '=', 'l.goods_receipt_id')->where('l.product_id', $product->id);
+            $show('Goods received', ['Receipt', 'Date', 'Status', 'Accepted'], (clone $q)->orderByDesc('g.received_on')->limit(50)
+                ->get(['g.number', 'g.received_on', 'g.status', 'l.accepted', 'l.factor'])
+                ->map(fn ($r) => [$r->number, $date($r->received_on), $r->status, $qty($r->accepted * $r->factor)])->all(), (clone $q)->count());
+        }
+        if (Schema::hasTable('stock_adjustment_lines')) {
+            $q = DB::table('stock_adjustment_lines as l')->join('stock_adjustments as a', 'a.id', '=', 'l.adjustment_id')->where('l.product_id', $product->id);
+            $show('Stock adjustments', ['Adjustment', 'Date', 'Reason', 'Status', 'Quantity'], (clone $q)->orderByDesc('a.created_at')->limit(50)
+                ->get(['a.number', 'a.created_at', 'a.reason', 'a.status', 'l.quantity'])
+                ->map(fn ($r) => [$r->number, $date($r->created_at), str_replace('_', ' ', $r->reason), $r->status, ((int) $r->quantity < 0 ? '-' : '+').$qty(abs((int) $r->quantity))])->all(), (clone $q)->count());
+        }
+        if (Schema::hasTable('stock_movements')) {
+            $q = DB::table('stock_movements')->where('product_id', $product->id);
+            $show('Stock movements', ['Date', 'Type', 'Warehouse', 'Status', 'Quantity', 'Reference'], (clone $q)->orderByDesc('occurred_at')->orderByDesc('id')->limit(50)
+                ->get(['occurred_at', 'movement_type', 'warehouse_id', 'status', 'quantity', 'reference'])
+                ->map(fn ($r) => [$date($r->occurred_at), str_replace('_', ' ', $r->movement_type), $wh($r->warehouse_id), $r->status, ((int) $r->quantity < 0 ? '-' : '+').$qty(abs((int) $r->quantity)), $r->reference])->all(), (clone $q)->count());
+        }
+        if (Schema::hasTable('stock_balances')) {
+            $rows = DB::table('stock_balances')->where('product_id', $product->id)->where('quantity', '!=', 0)->get(['warehouse_id', 'status', 'quantity']);
+            $show('In stock now', ['Warehouse', 'Status', 'Quantity'], $rows->map(fn ($r) => [$wh($r->warehouse_id), $r->status, $qty($r->quantity)])->all(), $rows->count());
         }
     }
 
