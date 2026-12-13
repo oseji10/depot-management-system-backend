@@ -189,6 +189,7 @@ Route::prefix('v1')->group(function () {
         Route::post('products/{id}/archive', [ProductController::class, 'archive'])->middleware('can:products.manage');
         Route::post('products/{id}/restore', [ProductController::class, 'restore'])->middleware('can:products.manage');
         Route::get('products/{id}/stats', [ProductController::class, 'stats'])->middleware('can:products.view');
+        Route::get('products/{id}/sales', [ProductController::class, 'sales'])->middleware('can:sales.view');
         Route::get('products/{id}/history', [ProductController::class, 'history'])->middleware('can:inventory.view');
         Route::get('products/{id}/image', [ProductController::class, 'image'])->middleware('can:products.view');
         Route::post('products/{id}/image', [ProductController::class, 'uploadImage'])->middleware('can:products.manage');

@@ -880,6 +880,38 @@ class ProductController extends Controller
     }
 
     /**
+     * Every sale of one product, newest first, voided ones included (marked, with the reason), so the full record can be
+     * read, e.g. before archiving it. ?status=completed|void narrows it.
+     */
+    public function sales(Request $request, int $id): JsonResponse
+    {
+        $product = Product::findOrFail($id);
+        $status = $request->query('status');
+
+        $base = fn () => DB::table('sale_lines as l')->join('sales as s', 's.id', '=', 'l.sale_id')
+            ->where('l.product_id', $product->id)->where('s.store_id', $product->store_id)
+            ->when(app(\App\Support\Tenancy\AccessScope::class)->branchId(), fn ($q, $b) => $q->where('s.branch_id', $b));
+
+        $rows = $base()->leftJoin('customers as c', 'c.id', '=', 's.customer_id')->leftJoin('users as u', 'u.id', '=', 's.created_by')
+            ->leftJoin('units as un', 'un.id', '=', 'l.unit_id')
+            ->when(in_array($status, ['completed', 'void'], true), fn ($q) => $q->where('s.status', $status))
+            ->orderByDesc('s.sold_at')->orderByDesc('s.id')
+            ->select(['s.id as sale_id', 's.number', 's.sold_at', 's.status', 's.voided_at', 's.void_reason', 'c.name as customer', 'u.name as seller',
+                'l.quantity', 'l.factor', 'un.name as unit', 'l.unit_price', 'l.line_total'])
+            ->paginate(min((int) $request->query('per_page', 25), 100));
+
+        $rows->getCollection()->transform(fn ($r) => [...(array) $r, 'base' => (int) $r->quantity * (int) $r->factor, 'unit' => \App\Support\Qty::isPiece($r->unit) ? null : $r->unit]);
+
+        $sum = fn (string $st) => $base()->where('s.status', $st)->selectRaw('COUNT(DISTINCT s.id) AS n, COALESCE(SUM(l.line_total), 0) AS v')->first();
+        [$done, $void] = [$sum('completed'), $sum('void')];
+
+        return response()->json([
+            ...$rows->toArray(),
+            'counts' => ['completed' => (int) $done->n, 'completed_value' => (int) $done->v, 'void' => (int) $void->n, 'void_value' => (int) $void->v],
+        ]);
+    }
+
+    /**
      * One product's figures for its statistics page: stock now, what sold over the period (by month, by variation, to whom),
      * what came in, and how profitable it was. Follows the branch picker like the rest of the app.
      */
