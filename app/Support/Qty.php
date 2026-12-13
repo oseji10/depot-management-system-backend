@@ -40,7 +40,7 @@ class Qty
      * @param  bool  $whole  Whole variations only: a loose leftover smaller than any variation is left out ("7 Crates",
      *                       never "7.75 Crates"). For reports, where the exact count of loose bottles doesn't matter.
      */
-    public static function text(Product $product, int $qty, bool $whole = false): string
+    public static function text(Product $product, int $qty, bool $whole = true): string
     {
         $product->loadMissing('units.unit');
         $base = $product->units->firstWhere('is_base', true)?->unit?->name;

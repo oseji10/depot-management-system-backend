@@ -155,16 +155,8 @@ class StockAdjustmentController extends Controller
             throw ValidationException::withMessages(['reason' => 'That reason does not apply to this kind of adjustment.']);
         }
 
-        $seen = [];
-
+        // One product may be on several lines (e.g. 44 Full crates on one, 1 Half crate on another): each line is booked on its own.
         foreach ($data['lines'] as $i => $line) {
-            $key = $line['product_id'].':'.$line['status'];
-
-            if (isset($seen[$key])) {
-                throw ValidationException::withMessages(["lines.$i.product_id" => 'The same product and status appears twice.']);
-            }
-            $seen[$key] = true;
-
             if (! empty($line['stock_batch_id']) && $line['status'] === StockStatus::SALEABLE && $line['quantity'] > 0 && $data['kind'] !== 'reclassify') {
                 throw ValidationException::withMessages(["lines.$i.stock_batch_id" => 'A batch can only be named when removing stock.']);
             }
