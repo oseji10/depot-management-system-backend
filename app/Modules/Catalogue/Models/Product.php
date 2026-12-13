@@ -39,7 +39,7 @@ class Product extends Model
 
     protected function casts(): array
     {
-        return ['is_returnable' => 'boolean', 'tracks_expiry' => 'boolean', 'is_active' => 'boolean', 'is_bundle' => 'boolean',
+        return ['is_returnable' => 'boolean', 'tracks_expiry' => 'boolean', 'is_active' => 'boolean', 'is_bundle' => 'boolean', 'archived_at' => 'datetime',
             'sells_single' => 'boolean', 'sells_variations' => 'boolean', 'sells_group' => 'boolean'];
     }
 

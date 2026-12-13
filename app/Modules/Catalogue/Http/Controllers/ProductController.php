@@ -48,6 +48,8 @@ class ProductController extends Controller
             ->when($request->query('rebate_category_id'), fn ($q, $v) => $q->where('rebate_category_id', $v))
             ->when($request->query('packaging'), fn ($q, $v) => $q->where('packaging', $v))
             ->when($request->query('status'), fn ($q, $v) => $q->where('is_active', $v === 'active'))
+            // Archived products are off the list (and every picker that uses it); ?archived=1 lists only them.
+            ->when(self::canArchive(), fn ($q) => $request->boolean('archived') ? $q->whereNotNull('archived_at') : $q->whereNull('archived_at'))
             ->when($request->query('search'), fn ($q, $s) => $q->where(
                 fn ($w) => $w->where('name', 'like', "%{$s}%")->orWhere('sku', 'like', "%{$s}%")->orWhere('brand', 'like', "%{$s}%")
             ))
@@ -134,6 +136,32 @@ class ProductController extends Controller
      * A product can only be deleted if nothing ever referenced it (no stock, sales, orders...). Products with history
      * are refused, because the database keeps every reference; switch those off with "Product is active" instead.
      */
+    /** Off the Products page and no longer sold; every sale and stock record stays. Restore brings it back. */
+    public function archive(Request $request, int $id): JsonResponse
+    {
+        abort_unless(self::canArchive(), 422, 'Run the latest database update (php artisan migrate) first.');
+        $product = Product::findOrFail($id);
+        $product->forceFill(['archived_at' => now(), 'archived_by' => $request->user()->id, 'is_active' => false])->save();
+
+        return response()->json($product);
+    }
+
+    public function restore(int $id): JsonResponse
+    {
+        abort_unless(self::canArchive(), 422, 'Run the latest database update (php artisan migrate) first.');
+        $product = Product::findOrFail($id);
+        $product->forceFill(['archived_at' => null, 'archived_by' => null, 'is_active' => true])->save();
+
+        return response()->json($product);
+    }
+
+    private static function canArchive(): bool
+    {
+        static $has = null;
+
+        return $has ??= \Illuminate\Support\Facades\Schema::hasColumn('products', 'archived_at');
+    }
+
     public function destroy(int $id): JsonResponse
     {
         $product = Product::findOrFail($id);
@@ -156,7 +184,11 @@ class ProductController extends Controller
                 $product->delete();
             });
         } catch (\Illuminate\Database\QueryException) {
-            abort(422, 'This product has stock, sales or purchase history and cannot be deleted. Untick "Product is active" to stop selling it.');
+            // The app offers to archive it instead.
+            return response()->json([
+                'message' => 'This product has stock, sales or purchase history, so it cannot be deleted. Archive it instead: it leaves the Products page and is no longer sold, and its history is kept.',
+                'code' => 'has_history',
+            ], 422);
         }
 
         if ($product->image_path) {
