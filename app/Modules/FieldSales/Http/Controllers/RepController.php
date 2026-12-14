@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Modules\FieldSales\Models\Trip;
 use App\Modules\FieldSales\Services\TripService;
+use App\Modules\FieldSales\Services\RepRecords;
 use App\Modules\FieldSales\Services\RepRoutes;
 use App\Modules\Inventory\Models\StockBalance;
 use App\Modules\Organization\Models\Warehouse;
@@ -28,7 +29,9 @@ class RepController extends Controller
             ->when($request->query('branch_id'), fn ($q, $b) => $q->where('branch_id', $b))
             ->get();
 
+        // Archived van salesmen are out of the list; ?archived=1 lists only them.
         $users = User::query()->visibleToActor()->whereIn('users.id', $vans->pluck('assigned_user_id'))
+            ->when($request->boolean('archived'), fn ($q) => $q->whereNotNull('users.archived_at'), fn ($q) => $q->whereNull('users.archived_at'))
             ->when($request->query('search'), fn ($q, $s) => $q->where(fn ($w) => $w->where('users.name', 'like', "%{$s}%")->orWhere('users.phone', 'like', "%{$s}%")))
             ->orderBy('users.name')->get()->keyBy('id');
 
@@ -68,6 +71,7 @@ class RepController extends Controller
                 'branch' => $v->branch, 'van' => ['id' => $v->id, 'name' => $v->name], 'branch_id' => $v->branch_id,
                 'terminal' => isset($kept[$u->id]) ? ['id' => $kept[$u->id]->id, 'name' => $kept[$u->id]->name] : null,
                 'can_delete' => ! isset($used[$u->id]),
+                'archived_at' => $u->archived_at?->toIso8601String(),
                 'open_trip' => $trip ? ['id' => $trip->id, 'number' => $trip->number, 'opened_at' => $trip->opened_at, 'device_pending' => (int) $trip->device_pending, 'device_seen_at' => $trip->device_seen_at] : null,
                 'routes' => ($routes[$u->id] ?? collect())->map(fn ($r) => ['id' => $r->id, 'name' => $r->name])->values(),
                 'units_on_van' => (int) ($onVan[$v->id] ?? 0),
@@ -164,33 +168,70 @@ class RepController extends Controller
         return response()->json($user->fresh()->only(['id', 'name', 'email', 'phone', 'is_active']));
     }
 
-    /** Only a van salesman who has never sold, taken stock, or logged an expense can be deleted. Anyone else is disabled instead. */
-    public function destroy(int $id): JsonResponse
+    /**
+     * Only a van salesman with no history can be deleted: no sales, trips, stock loads, expenses or payments. Leftovers of
+     * test records that were removed straight from the database (stock movements whose sale or trip is gone, empty stock
+     * lines, phone sync problems) are cleared with them. Anyone with history is archived instead.
+     */
+    public function destroy(int $id, RepRecords $records): JsonResponse
     {
         $user = User::query()->visibleToActor()->findOrFail($id);
         $van = Warehouse::vanOf($user->id);
         abort_unless($van, 404);
 
-        foreach (['sales' => 'created_by', 'trips' => 'rep_id', 'trip_loads' => 'user_id', 'expenses' => 'created_by'] as $table => $column) {
-            abort_if(\Illuminate\Support\Facades\DB::table($table)->where($column, $user->id)->exists(), 422, 'This van salesman already has sales or trip history, so they cannot be deleted. Disable their account instead.');
-        }
-
         abort_if(StockBalance::where('warehouse_id', $van->id)->where('quantity', '<>', 0)->exists(), 422, 'There is stock on this van salesman\'s van. Check it in first.');
 
+        $scan = $records->scan($user, $van);
+        if ($history = $records->historyText($scan)) {
+            return response()->json([
+                'message' => "{$user->name} has {$history}, so they cannot be deleted. Archive them instead.",
+                'code' => 'has_history',
+            ], 422);
+        }
+
         try {
-            \Illuminate\Support\Facades\DB::transaction(function () use ($user, $van) {
-                \App\Modules\Sales\Models\PosTerminal::where('assigned_user_id', $user->id)->update(['assigned_user_id' => null, 'keep_with_rep' => false]);
-                RepRoutes::assign($user->id, []);
-                \App\Modules\Hr\Models\Employee::withoutGlobalScopes()->where('user_id', $user->id)->update(['user_id' => null]);
-                $user->tokens()->delete();
-                $user->syncRoles([]);
-                $van->forceDelete();
-                $user->delete();
-            });
-        } catch (\Illuminate\Database\QueryException) {
-            abort(422, 'This van salesman is referenced by other records, so they cannot be deleted. Disable their account instead.');
+            $records->deleteRep($user, $van, $scan);
+        } catch (\Illuminate\Database\QueryException $e) {
+            report($e);
+            return response()->json([
+                'message' => "{$user->name} is still linked to other records, so they cannot be deleted. Archive them instead.",
+                'code' => 'has_history',
+            ], 422);
         }
 
         return response()->json(null, 204);
+    }
+
+    /** Out of the lists and unable to log in, history kept. Not while they have stock out. */
+    public function archive(Request $request, int $id): JsonResponse
+    {
+        $user = User::query()->visibleToActor()->findOrFail($id);
+        $van = Warehouse::vanOf($user->id);
+        abort_unless($van, 404);
+        abort_if($this->trips->openTripFor($user) || StockBalance::where('warehouse_id', $van->id)->where('quantity', '<>', 0)->exists(), 422,
+            "{$user->name} still has stock out. Check them in before archiving them.");
+
+        \Illuminate\Support\Facades\DB::transaction(function () use ($user, $van, $request) {
+            $user->forceFill(['archived_at' => now(), 'archived_by' => $request->user()->id, 'is_active' => false])->save();
+            $user->tokens()->delete();
+            // Their card terminal is freed for someone else.
+            \App\Modules\Sales\Models\PosTerminal::where('assigned_user_id', $user->id)->update(['assigned_user_id' => null, 'keep_with_rep' => false]);
+            $van->update(['is_active' => false]);
+        });
+
+        return response()->json(['id' => $user->id, 'archived_at' => $user->archived_at?->toIso8601String()]);
+    }
+
+    /** Back in the list and able to log in again. */
+    public function restore(int $id): JsonResponse
+    {
+        $user = User::query()->visibleToActor()->findOrFail($id);
+        $van = Warehouse::vanOf($user->id);
+        abort_unless($van, 404);
+
+        $user->forceFill(['archived_at' => null, 'archived_by' => null, 'is_active' => true])->save();
+        $van->update(['is_active' => true]);
+
+        return response()->json(['id' => $user->id, 'archived_at' => null]);
     }
 }

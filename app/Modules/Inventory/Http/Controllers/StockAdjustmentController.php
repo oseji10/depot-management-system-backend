@@ -37,9 +37,23 @@ class StockAdjustmentController extends Controller
         return response()->json($rows);
     }
 
+    /**
+     * One adjustment. Each line carries its quantity in whole variations ("8 Packs", never 192), and while it waits for
+     * approval, what the warehouse holds of what it takes out, so the approver sees a short line before approving.
+     */
     public function show(int $id): JsonResponse
     {
-        return response()->json(StockAdjustment::with([...self::WITH, 'lines.product:id,name,sku'])->findOrFail($id));
+        $adjustment = StockAdjustment::with([...self::WITH, 'lines.product:id,name,sku,kind'])->findOrFail($id);
+        $data = $adjustment->toArray();
+        $short = $adjustment->status === 'pending' ? collect($this->shortages($adjustment))->keyBy(fn ($s) => "{$s['product_id']}:{$s['status']}") : collect();
+        foreach ($adjustment->lines as $i => $line) {
+            $product = $line->product;
+            $data['lines'][$i]['quantity_text'] = $product ? \App\Support\Qty::text($product, abs((int) $line->quantity)) : (string) abs((int) $line->quantity);
+            $s = $short["{$line->product_id}:{$line->status}"] ?? null;
+            $data['lines'][$i]['short'] = $s ? ['have' => $s['have_text'], 'need' => $s['need_text']] : null;
+        }
+
+        return response()->json($data);
     }
 
     public function store(Request $request, DocumentNumber $numbers): JsonResponse
@@ -95,6 +109,20 @@ class StockAdjustmentController extends Controller
     {
         $actor = $request->user();
 
+        // Every short line at once, by name, rather than the ledger stopping at the first one.
+        $pending = StockAdjustment::with('lines.product')->findOrFail($id);
+        if ($pending->status === 'pending' && ($short = $this->shortages($pending))) {
+            $where = Warehouse::find($pending->warehouse_id)?->name ?? 'this warehouse';
+
+            return response()->json([
+                'message' => "Not enough stock in {$where} to approve this. "
+                    .collect($short)->map(fn ($s) => "{$s['product']}: {$s['have_text']} {$s['status']} on the system, this needs {$s['need_text']}")->implode('. ')
+                    .'. Count the stock or reject this request so it can be sent again with the right quantities.',
+                'code' => 'not_enough_stock',
+                'shortages' => collect($short)->map(fn ($s) => collect($s)->only(['product_id', 'product', 'status', 'have', 'need', 'have_text', 'need_text']))->values(),
+            ], 422);
+        }
+
         DB::transaction(function () use ($id, $actor) {
             $adjustment = StockAdjustment::with('lines')->lockForUpdate()->findOrFail($id);
 
@@ -145,6 +173,41 @@ class StockAdjustmentController extends Controller
         });
 
         return $this->show($id);
+    }
+
+    /**
+     * Lines that take out more than the warehouse holds, per product and status (several lines of one product added up).
+     *
+     * @return list<array{product_id:int, product:string, status:string, have:int, need:int, have_text:string, need_text:string}>
+     */
+    private function shortages(StockAdjustment $adjustment): array
+    {
+        $need = [];
+        foreach ($adjustment->lines as $line) {
+            $out = $adjustment->kind === 'reclassify' ? (int) $line->quantity : max(0, -(int) $line->quantity);
+            if ($out > 0) {
+                $key = "{$line->product_id}:{$line->status}";
+                $need[$key] = ['line' => $line, 'need' => ($need[$key]['need'] ?? 0) + $out];
+            }
+        }
+
+        $short = [];
+        foreach ($need as $n) {
+            $line = $n['line'];
+            $have = (int) DB::table('stock_balances')->where(['warehouse_id' => $adjustment->warehouse_id, 'product_id' => $line->product_id, 'status' => $line->status])->sum('quantity');
+            if ($have >= $n['need']) {
+                continue;
+            }
+            $product = $line->product ?? \App\Modules\Catalogue\Models\Product::withoutGlobalScopes()->find($line->product_id);
+            $short[] = [
+                'product_id' => (int) $line->product_id, 'product' => $product?->name ?? 'A product', 'status' => $line->status,
+                'have' => $have, 'need' => $n['need'],
+                'have_text' => $product ? \App\Support\Qty::text($product, max(0, $have)) : (string) $have,
+                'need_text' => $product ? \App\Support\Qty::text($product, $n['need']) : (string) $n['need'],
+            ];
+        }
+
+        return $short;
     }
 
     private function assertLinesMakeSense(array $data): void

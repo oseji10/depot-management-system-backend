@@ -399,4 +399,78 @@ class VanCorrectionsTest extends TestCase
         $this->getJson("/api/v1/sales?created_by={$rep->id}")->assertOk()->assertJsonPath('total', 1)->assertJsonPath('data.0.creator.id', $rep->id);
         $this->getJson("/api/v1/sales/summary?created_by={$this->owner->id}")->assertOk()->assertJsonPath('orders', 1)->assertJsonPath('sales', 620_000);
     }
+
+    public function test_a_van_salesman_with_only_leftovers_of_deleted_test_data_is_deleted(): void
+    {
+        [$rep, $van] = $this->rep();
+        // What deleting test trips straight from the database leaves behind: van movements of a trip that is gone (stock in and
+        // back out, so the van holds nothing), the empty stock line they made, and a phone sync problem.
+        $gone = new \App\Modules\FieldSales\Models\Trip;
+        $gone->id = 9999;
+        $gone->exists = true;
+        $stock = app(StockService::class);
+        $stock->move($van, $this->coke->id, 'saleable', 24, 'trip_issue', ['source' => $gone, 'idempotency_key' => 'test:in']);
+        $stock->move($van, $this->coke->id, 'saleable', -24, 'trip_return', ['source' => $gone, 'idempotency_key' => 'test:out']);
+        DB::table('sync_issues')->insert(['store_id' => $this->store->id, 'user_id' => $rep->id, 'kind' => 'sale', 'client_ref' => 'x1', 'payload' => '{}', 'error' => 'test', 'created_at' => now(), 'updated_at' => now()]);
+
+        // The check lists them as leftovers, with no history.
+        $this->artisan('reps:history')->expectsOutputToContain('Musa')->assertSuccessful();
+        $this->artisan('reps:history', ['--delete' => true])->assertFailed(); // never deletes everyone at once
+        $this->artisan('reps:history', ['rep' => [$rep->id]])->expectsOutputToContain('leftover 2 stock movements on the van')->assertSuccessful();
+
+        Sanctum::actingAs($this->owner);
+        $this->deleteJson("/api/v1/reps/{$rep->id}")->assertNoContent();
+        $this->assertDatabaseMissing('users', ['id' => $rep->id]);
+        $this->assertSame(0, DB::table('stock_movements')->where('warehouse_id', $van->id)->count());
+        $this->assertSame(0, DB::table('sync_issues')->where('user_id', $rep->id)->count());
+    }
+
+    public function test_a_van_salesman_with_trips_is_archived_not_deleted_and_can_be_restored(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 1)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($this->owner);
+        $this->postJson("/api/v1/reps/{$rep->id}/archive")->assertStatus(422)->assertJsonPath('message', 'Musa still has stock out. Check them in before archiving them.');
+
+        $this->postJson("/api/v1/trips/{$trip}/check-in", ['to_warehouse_id' => $this->w1->id, 'close' => true, 'cash_handed_in' => 0,
+            'returns' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]]])->assertOk();
+
+        $r = $this->deleteJson("/api/v1/reps/{$rep->id}")->assertStatus(422)->assertJsonPath('code', 'has_history');
+        $this->assertStringContainsString('1 trip', $r->json('message'));
+        $this->artisan('reps:history', ['rep' => [$rep->id], '--delete' => true, '--force' => true])->expectsOutputToContain('Not deleted: they have')->assertFailed();
+
+        $this->postJson("/api/v1/reps/{$rep->id}/archive")->assertOk();
+        $this->assertFalse((bool) $rep->fresh()->is_active);
+        $this->assertNotNull($rep->fresh()->archived_at);
+        $this->assertSame([], array_column($this->getJson('/api/v1/reps')->json(), 'id'));
+        $this->assertSame([$rep->id], array_column($this->getJson('/api/v1/reps?archived=1')->json(), 'id'));
+        $this->assertGreaterThanOrEqual(400, $this->postJson('/api/v1/auth/login', ['email' => 'musa@a.test', 'password' => 'password123'])->status()); // cannot log in
+
+        $this->postJson("/api/v1/reps/{$rep->id}/restore")->assertOk();
+        $this->assertTrue((bool) $rep->fresh()->is_active);
+        $this->assertSame([$rep->id], array_column($this->getJson('/api/v1/reps')->json(), 'id'));
+    }
+
+    public function test_approving_damages_names_every_line_without_enough_stock(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $have = $this->onHand($this->w1->id);
+        $adj = $this->postJson('/api/v1/stock-adjustments', ['warehouse_id' => $this->w1->id, 'kind' => 'reclassify', 'reason' => 'damaged',
+            'lines' => [['product_id' => $this->coke->id, 'status' => 'saleable', 'to_status' => 'damaged', 'quantity' => $have + 12]]])->assertCreated()->json('id');
+
+        $show = $this->getJson("/api/v1/stock-adjustments/{$adj}")->assertOk();
+        $this->assertNotNull($show->json('lines.0.short'));
+        $this->assertStringNotContainsString('Pcs', $show->json('lines.0.quantity_text'));
+
+        $r = $this->postJson("/api/v1/stock-adjustments/{$adj}/approve")->assertStatus(422)->assertJsonPath('code', 'not_enough_stock');
+        $this->assertStringContainsString($this->coke->name, $r->json('message'));
+        $this->assertSame($have, $this->onHand($this->w1->id)); // nothing moved
+
+        $ok = $this->postJson('/api/v1/stock-adjustments', ['warehouse_id' => $this->w1->id, 'kind' => 'reclassify', 'reason' => 'damaged',
+            'lines' => [['product_id' => $this->coke->id, 'status' => 'saleable', 'to_status' => 'damaged', 'quantity' => 12]]])->json('id');
+        $this->assertNull($this->getJson("/api/v1/stock-adjustments/{$ok}")->json('lines.0.short'));
+        $this->postJson("/api/v1/stock-adjustments/{$ok}/approve")->assertOk();
+        $this->assertSame(12, $this->onHand($this->w1->id, 'damaged'));
+    }
 }
