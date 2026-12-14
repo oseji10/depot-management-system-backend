@@ -16,9 +16,9 @@ use Illuminate\Validation\Rule;
 class SaleReturnController extends Controller
 {
     /** What is still owed to the customer on a credit note, as SQL (see SaleReturn::open_amount). */
-    private const OPEN = '(total - applied_to_balance - refunded - settled)';
+    private const OPEN = "(CASE WHEN credit_status = 'issued' THEN total - applied_to_balance - refunded - settled ELSE 0 END)";
 
-    private const WITH = ['sale:id,number,sold_at', 'customer:id,name,phone', 'creator:id,name', 'lines.product:id,name,sku', 'lines.unit:id,name', 'warehouse:id,name,type'];
+    private const WITH = ['sale:id,number,sold_at,balance_due,status', 'customer:id,name,phone', 'creator:id,name', 'creditor:id,name', 'lines.product:id,name,sku', 'lines.unit:id,name', 'warehouse:id,name,type'];
 
     public function __construct(private ReturnService $service)
     {
@@ -28,11 +28,14 @@ class SaleReturnController extends Controller
     {
         $rows = SaleReturn::query()->with(['sale:id,number', 'customer:id,name,phone', 'creator:id,name'])
             ->when($request->query('sale_id'), fn ($q, $v) => $q->where('sale_id', $v))
+            // Credit notes page: only returns whose credit note was issued. Returns page: ?credit=pending|issued|none.
+            ->when($request->boolean('credit_notes'), fn ($q) => $q->where('credit_status', 'issued'))
+            ->when(in_array($request->query('credit'), ['pending', 'issued', 'none'], true), fn ($q) => $q->where('credit_status', $request->query('credit')))
             ->when($request->query('customer_id'), fn ($q, $v) => $q->where('customer_id', $v))
             // open: the business still owes the customer something on it; settled: nothing left to hand back.
             ->when($request->query('status') === 'open', fn ($q) => $q->whereRaw(self::OPEN.' > 0'))
             ->when($request->query('status') === 'settled', fn ($q) => $q->whereRaw(self::OPEN.' <= 0'))
-            ->when($request->query('search'), fn ($q, $s) => $q->where(fn ($w) => $w->where('number', 'like', "%{$s}%")
+            ->when($request->query('search'), fn ($q, $s) => $q->where(fn ($w) => $w->where('number', 'like', "%{$s}%")->orWhere('credit_number', 'like', "%{$s}%")
                 ->orWhereHas('customer', fn ($c) => $c->where('name', 'like', "%{$s}%")->orWhere('phone', 'like', "%{$s}%"))
                 ->orWhereHas('sale', fn ($c) => $c->where('number', 'like', "%{$s}%"))))
             // On the Credit notes page, the ones still owing the customer come first.
@@ -49,6 +52,7 @@ class SaleReturnController extends Controller
         $open = SaleReturn::query()->whereRaw(self::OPEN.' > 0');
 
         return response()->json([
+            'awaiting_credit' => SaleReturn::query()->where('credit_status', 'pending')->count(),
             'open' => (clone $open)->count(),
             'owed' => (int) (clone $open)->sum(DB::raw(self::OPEN)),
             // Everything given back this month: paid back at the counter, taken off what customers owed, and settled later.
@@ -58,7 +62,7 @@ class SaleReturnController extends Controller
 
     private function settledSince(\DateTimeInterface $from): int
     {
-        $atIssue = SaleReturn::query()->where('returned_at', '>=', $from)->selectRaw('COALESCE(SUM(refunded + applied_to_balance), 0) AS v')->value('v');
+        $atIssue = SaleReturn::query()->where('credit_status', 'issued')->where('credited_at', '>=', $from)->selectRaw('COALESCE(SUM(refunded + applied_to_balance), 0) AS v')->value('v');
 
         return (int) $atIssue + (int) CreditNoteSettlement::where('settled_at', '>=', $from)->sum('amount');
     }
@@ -86,7 +90,7 @@ class SaleReturnController extends Controller
         [$pFrom, $pTo] = [$start->subDays($days)->setTimezone($db), $from];
 
         $notes = fn ($a, $b) => SaleReturn::query()->where('returned_at', '>=', $a)->where('returned_at', '<', $b);
-        $now = $notes($from, $to)->selectRaw('COUNT(*) AS n, COALESCE(SUM(total),0) AS value, COALESCE(SUM(refunded),0) AS refunded, COALESCE(SUM(applied_to_balance),0) AS applied, COALESCE(SUM(exchange_credit),0) AS exchange, COALESCE(SUM('.self::OPEN.'),0) AS open')->first();
+        $now = $notes($from, $to)->selectRaw('COUNT(*) AS n, COALESCE(SUM(total),0) AS value, COALESCE(SUM(refunded),0) AS refunded, COALESCE(SUM(applied_to_balance),0) AS applied, COALESCE(SUM(exchange_credit),0) AS exchange, COALESCE(SUM('.self::OPEN.'),0) AS open, COALESCE(SUM(CASE WHEN credit_status = \'pending\' THEN total ELSE 0 END),0) AS pending')->first();
         $before = $notes($pFrom, $pTo)->selectRaw('COUNT(*) AS n, COALESCE(SUM(total),0) AS value')->first();
         $ids = $notes($from, $to)->pluck('id');
         $later = CreditNoteSettlement::whereIn('sale_return_id', $ids)->groupBy('method')->selectRaw('method, SUM(amount) AS v')->pluck('v', 'method');
@@ -123,6 +127,8 @@ class SaleReturnController extends Controller
                 ['key' => 'later_money', 'label' => 'Refunded later', 'value' => (int) ($later['cash'] ?? 0) + (int) ($later['transfer'] ?? 0)],
                 ['key' => 'later_sale', 'label' => 'Used on a sale', 'value' => (int) ($later['sale'] ?? 0)],
                 ['key' => 'open', 'label' => 'Still owed', 'value' => (int) $now->open],
+                // Returns whose credit note is not issued yet.
+                ['key' => 'pending', 'label' => 'Credit not issued yet', 'value' => (int) $now->pending],
             ],
             'series' => collect($series)->map(fn ($v, $k) => ['date' => $k, 'value' => $v])->values(),
             'products' => $lines->map(fn ($r) => ['name' => $r->name, 'qty' => ($p = $models->get($r->id)) ? \App\Support\Qty::text($p, (int) $r->base, true) : number_format((int) $r->base), 'value' => (int) $r->value])->values(),
@@ -144,6 +150,19 @@ class SaleReturnController extends Controller
             'payable_sales' => $cn->customer_id ? Sale::where('customer_id', $cn->customer_id)->where('status', 'completed')->where('balance_due', '>', 0)
                 ->orderBy('sold_at')->get(['id', 'number', 'sold_at', 'total', 'balance_due']) : [],
         ]);
+    }
+
+    /** Issue the credit note for a return (or close it with no credit, saying why). */
+    public function credit(Request $request, int $id): JsonResponse
+    {
+        $data = $request->validate([
+            'refund_method' => ['nullable', Rule::in(['cash', 'transfer', 'exchange', 'later'])],
+            'none' => ['sometimes', 'boolean'],
+            'note' => ['nullable', 'string', 'max:255', 'required_if:none,true'],
+        ]);
+        SaleReturn::findOrFail($id);
+
+        return response()->json($this->service->credit($id, $data, $request->user())->load(self::WITH));
     }
 
     /** Hand back what a credit note still owes, or use it on a sale the customer owes on. */
@@ -186,6 +205,6 @@ class SaleReturnController extends Controller
         Sale::findOrFail($saleId);
         $return = $this->service->create($saleId, $data, $request->user());
 
-        return response()->json($return->load(self::WITH), 201);
+        return response()->json($return->fresh(self::WITH), 201);
     }
 }

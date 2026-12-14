@@ -52,6 +52,8 @@ class StockAdjustmentController extends Controller
             $s = $short["{$line->product_id}:{$line->status}"] ?? null;
             $data['lines'][$i]['short'] = $s ? ['have' => $s['have_text'], 'need' => $s['need_text']] : null;
         }
+        // Who can sign it off (anyone with approval rights but the person who asked), so they know whom to ask.
+        $data['approvers'] = $adjustment->status === 'pending' ? self::approvers($adjustment->store_id, $adjustment->created_by) : [];
 
         return response()->json($data);
     }
@@ -173,6 +175,21 @@ class StockAdjustmentController extends Controller
         });
 
         return $this->show($id);
+    }
+
+    /** Names of the active users of a business who may approve stock requests, leaving out the one who asked. */
+    public static function approvers(int $storeId, ?int $except): array
+    {
+        $ids = DB::table('model_has_roles as mr')
+            ->join('role_has_permissions as rp', 'rp.role_id', '=', 'mr.role_id')
+            ->join('permissions as p', 'p.id', '=', 'rp.permission_id')
+            ->where('p.name', 'inventory.approve')->where('mr.store_id', $storeId)
+            ->where('mr.model_type', (new \App\Models\User)->getMorphClass())
+            ->pluck('mr.model_id')->unique();
+
+        return \App\Models\User::query()->withoutGlobalScopes()->whereIn('id', $ids)->where('is_active', true)
+            ->when(\Illuminate\Support\Facades\Schema::hasColumn('users', 'archived_at'), fn ($q) => $q->whereNull('archived_at'))
+            ->when($except, fn ($q) => $q->where('id', '<>', $except))->orderBy('name')->pluck('name')->all();
     }
 
     /**

@@ -153,7 +153,10 @@ class ProformaController extends Controller
             $list = $unit && isset($effective[$unit->id]) ? Money::kobo($effective[$unit->id]['price']) : null;
 
             return ['product_id' => $l->product_id, 'unit_id' => $l->unit_id, 'quantity' => $l->quantity, 'unit_price' => $l->unit_price];
-        })->values()->all();
+        })
+            // The same product, variation and price quoted on two lines becomes one line of the sale.
+            ->groupBy(fn ($l) => "{$l['product_id']}:{$l['unit_id']}:{$l['unit_price']}")
+            ->map(fn ($g) => [...$g->first(), 'quantity' => $g->sum('quantity')])->values()->all();
 
         if (empty($data['payments']) && $proforma->customer_id === null) {
             throw ValidationException::withMessages(['customer_id' => 'Choose a customer on the proforma first, or take payment now. A sale with nothing paid must be on credit for a known customer.']);

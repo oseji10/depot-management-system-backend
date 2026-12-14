@@ -303,6 +303,7 @@ Route::prefix('v1')->group(function () {
         Route::get('returns/analytics', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'analytics'])->middleware('can:sales.view');
         Route::get('returns/{id}', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'show'])->middleware('can:sales.view');
         Route::post('returns/{id}/settle', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'settle'])->middleware('can:sales.refund');
+        Route::post('returns/{id}/credit', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'credit'])->middleware('can:sales.refund');
         Route::get('sales/{id}/returnable', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'returnable'])->middleware('can:sales.refund');
         Route::post('sales/{id}/returns', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'store'])->middleware('can:sales.refund');
         Route::post('sales/{id}/void', [SaleController::class, 'void'])->middleware('can:sales.refund');
@@ -366,6 +367,8 @@ Route::prefix('v1')->group(function () {
 
         Route::get('staff-charges', [StaffChargeController::class, 'index'])->middleware('can:staff-charges.view');
         Route::post('staff-charges', [StaffChargeController::class, 'store'])->middleware('can:staff-charges.manage');
+        Route::put('staff-charges/{id}', [StaffChargeController::class, 'update'])->middleware('can:staff-charges.manage');
+        Route::get('staff-charges/{id}/history', [StaffChargeController::class, 'history'])->middleware('can:staff-charges.view');
         Route::post('staff-charges/{id}/approve', [StaffChargeController::class, 'approve'])->middleware('can:staff-charges.approve');
         Route::post('staff-charges/{id}/reject', [StaffChargeController::class, 'reject'])->middleware('can:staff-charges.approve');
         Route::post('staff-charges/{id}/waive', [StaffChargeController::class, 'waive'])->middleware('can:staff-charges.approve');

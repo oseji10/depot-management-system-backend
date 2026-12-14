@@ -34,7 +34,7 @@ class FieldSyncController extends Controller
         $trip = $this->trips->openTripFor($user);
         // A van salesman with routes downloads only those routes' customers; the rest can be loaded on request (see customers()).
         $mine = RepRoutes::customerIds($user->id);
-        $customers = Customer::where('is_active', true)->when($mine !== null, fn ($q) => $q->whereIn('id', $mine))->orderBy('name')->limit(3000)->get(['id', 'name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']);
+        $customers = Customer::where('is_active', true)->when($mine !== null, fn ($q) => $q->whereIn('id', $mine))->orderBy('name')->limit(3000)->get(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']);
         $owing = Customer::outstanding($customers->pluck('id')->all());
 
         return response()->json([
@@ -44,7 +44,7 @@ class FieldSyncController extends Controller
             'van' => ['id' => $van->id, 'name' => $van->name],
             'trip' => $trip ? ['id' => $trip->id, 'number' => $trip->number, 'opened_at' => $trip->opened_at] : null,
             'catalogue' => $this->catalogue->build($van),
-            'customers' => $customers->map(fn ($c) => [...$c->only(['id', 'name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']), 'owing' => (int) ($owing[$c->id] ?? 0)])->values(),
+            'customers' => $customers->map(fn ($c) => [...$c->only(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']), 'owing' => (int) ($owing[$c->id] ?? 0)])->values(),
             'routes' => RepRoutes::routesOf($user->id),
             'other_routes' => $mine === null ? [] : $this->otherRoutes($user->id),
             'expense_categories' => ExpenseCategory::where('is_active', true)->orderBy('name')->get(['id', 'name']),
@@ -78,10 +78,10 @@ class FieldSyncController extends Controller
             $q->whereIn('id', \Illuminate\Support\Facades\DB::table('customer_group_members')->where('customer_group_id', (int) $data['route_id'])->select('customer_id'));
         }
 
-        $customers = $q->orderBy('name')->limit(3000)->get(['id', 'name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']);
+        $customers = $q->orderBy('name')->limit(3000)->get(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']);
         $owing = Customer::outstanding($customers->pluck('id')->all());
 
-        return response()->json(['customers' => $customers->map(fn ($c) => [...$c->only(['id', 'name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']), 'owing' => (int) ($owing[$c->id] ?? 0)])->values()]);
+        return response()->json(['customers' => $customers->map(fn ($c) => [...$c->only(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']), 'owing' => (int) ($owing[$c->id] ?? 0)])->values()]);
     }
 
     public function sync(Request $request): JsonResponse

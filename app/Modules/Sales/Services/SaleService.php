@@ -125,12 +125,19 @@ class SaleService
                 $cost = $this->bundles->issue($storeId, $line['product_id'], $base, $line['unit_id']);
                 $cogs += $cost;
 
-                $sale->lines()->create([
-                    'store_id' => $storeId, 'product_id' => $line['product_id'], 'unit_id' => $line['unit_id'], 'factor' => $line['factor'],
-                    'quantity' => $line['quantity'], 'list_price' => $line['list_price'], 'unit_price' => $line['unit_price'],
-                    'line_total' => $line['line_total'], 'cost_total' => $cost,
-                    'mix_layout_id' => $line['mix_layout_id'], 'mix_group' => $line['mix_group'], 'mix_label' => $line['mix_label'] ?? null,
-                ]);
+                // More of a product already on the sale (same variation, same price) goes on its line, not a new one.
+                $same = empty($line['mix_group']) ? $sale->lines()->where('product_id', $line['product_id'])->where('unit_id', $line['unit_id'])
+                    ->where('unit_price', $line['unit_price'])->where('list_price', $line['list_price'])->whereNull('mix_group')->lockForUpdate()->first() : null;
+                if ($same) {
+                    $same->update(['quantity' => $same->quantity + $line['quantity'], 'line_total' => $same->line_total + $line['line_total'], 'cost_total' => $same->cost_total + $cost]);
+                } else {
+                    $sale->lines()->create([
+                        'store_id' => $storeId, 'product_id' => $line['product_id'], 'unit_id' => $line['unit_id'], 'factor' => $line['factor'],
+                        'quantity' => $line['quantity'], 'list_price' => $line['list_price'], 'unit_price' => $line['unit_price'],
+                        'line_total' => $line['line_total'], 'cost_total' => $cost,
+                        'mix_layout_id' => $line['mix_layout_id'], 'mix_group' => $line['mix_group'], 'mix_label' => $line['mix_label'] ?? null,
+                    ]);
+                }
             }
 
             $sale->update(['cogs_total' => $cogs]);
@@ -205,12 +212,19 @@ class SaleService
                 ], $line['unit_id']);
                 $cost = $this->bundles->issue($storeId, $line['product_id'], $base, $line['unit_id']);
                 $cogs += $cost;
-                $sale->lines()->create([
-                    'store_id' => $storeId, 'product_id' => $line['product_id'], 'unit_id' => $line['unit_id'], 'factor' => $line['factor'],
-                    'quantity' => $line['quantity'], 'list_price' => $line['list_price'], 'unit_price' => $line['unit_price'],
-                    'line_total' => $line['line_total'], 'cost_total' => $cost,
-                    'mix_layout_id' => $line['mix_layout_id'], 'mix_group' => $line['mix_group'], 'mix_label' => $line['mix_label'] ?? null,
-                ]);
+                // More of a product already on the sale (same variation, same price) goes on its line, not a new one.
+                $same = empty($line['mix_group']) ? $sale->lines()->where('product_id', $line['product_id'])->where('unit_id', $line['unit_id'])
+                    ->where('unit_price', $line['unit_price'])->where('list_price', $line['list_price'])->whereNull('mix_group')->lockForUpdate()->first() : null;
+                if ($same) {
+                    $same->update(['quantity' => $same->quantity + $line['quantity'], 'line_total' => $same->line_total + $line['line_total'], 'cost_total' => $same->cost_total + $cost]);
+                } else {
+                    $sale->lines()->create([
+                        'store_id' => $storeId, 'product_id' => $line['product_id'], 'unit_id' => $line['unit_id'], 'factor' => $line['factor'],
+                        'quantity' => $line['quantity'], 'list_price' => $line['list_price'], 'unit_price' => $line['unit_price'],
+                        'line_total' => $line['line_total'], 'cost_total' => $cost,
+                        'mix_layout_id' => $line['mix_layout_id'], 'mix_group' => $line['mix_group'], 'mix_label' => $line['mix_label'] ?? null,
+                    ]);
+                }
             }
 
             $before = $sale->only(['total', 'balance_due']);

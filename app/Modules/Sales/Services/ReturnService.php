@@ -17,9 +17,11 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 /**
- * Goods a customer sends back after buying (a credit note). One transaction: the goods go back on a shelf, their cost
- * goes back into inventory, the sale is reduced in the books, and the value is first taken off whatever the customer
- * still owes on that sale; only the rest is handed back as money (cash or transfer).
+ * Goods a customer sends back after buying. Two steps:
+ *  1. the return (RET-…): the goods go back on a shelf and their cost back into inventory;
+ *  2. the credit note (CN-…), issued from the return: the sale is reduced in the books, the value is first taken off
+ *     whatever the customer still owes on that sale, and only the rest is handed back (cash, transfer, exchange, later).
+ *     Or no credit, with the reason.
  *
  * Container deposits are not touched here; settle empties on the Containers page.
  */
@@ -69,26 +71,15 @@ class ReturnService
                 $picked[] = [$line, $qty, $value, $cost];
             }
 
-            $applied = min($total, $sale->balance_due);
-            $refund = $total - $applied;
-            $method = $data['refund_method'] ?? null;
-
-            if ($refund > 0 && ! in_array($method, ['cash', 'transfer', 'exchange', 'later'], true)) {
-                throw ValidationException::withMessages(['refund_method' => sprintf('%s must be handed back. Choose cash, transfer, exchange or pay back later.', number_format($refund / 100, 2))]);
-            }
-
-            // An exchange hands no money back: the value stays as credit on the customer's account for the replacement goods.
-            // "Later" hands nothing back yet either: the credit note stays open until it is settled on the Credit notes page.
-            $exchange = $refund > 0 && $method === 'exchange';
-            $later = $refund > 0 && $method === 'later';
             $warehouse = $this->shelf($sale);
             $status = ($data['restock_status'] ?? 'saleable') === 'damaged' ? 'damaged' : 'saleable';
 
             $return = SaleReturn::create([
                 'store_id' => $sale->store_id, 'branch_id' => $sale->branch_id, 'warehouse_id' => $warehouse->id, 'sale_id' => $sale->id,
-                'customer_id' => $sale->customer_id, 'number' => $this->numbers->next($sale->store_id, 'CN'), 'returned_at' => now(),
+                'customer_id' => $sale->customer_id, 'number' => $this->numbers->next($sale->store_id, 'RET'), 'returned_at' => now(),
                 'reason' => $data['reason'], 'restock_status' => $status, 'total' => $total, 'cogs_back' => $cogs,
-                'applied_to_balance' => $applied, 'refunded' => $exchange || $later ? 0 : $refund, 'exchange_credit' => $exchange ? $refund : 0, 'refund_method' => $refund > 0 ? $method : null, 'created_by' => $actor->id,
+                'applied_to_balance' => 0, 'refunded' => 0, 'exchange_credit' => 0, 'refund_method' => null, 'created_by' => $actor->id,
+                'credit_status' => 'pending',
             ]);
 
             foreach ($picked as $k => [$line, $qty, $value, $cost]) {
@@ -105,7 +96,62 @@ class ReturnService
                 $this->bundles->add($sale->store_id, $line->product_id, $base, $cost, $line->unit_id);
             }
 
-            $this->posting->saleReturn($return, $actor);
+            // Only the goods are booked now (back into inventory, out of cost of sales). The sale itself is reduced when
+            // the credit note is issued.
+            $this->posting->saleReturnGoods($return, $actor);
+
+            // Older screens still send how the money goes back with the return: then the credit note follows at once.
+            if (array_key_exists('refund_method', $data)) {
+                return $this->credit($return->id, ['refund_method' => $data['refund_method']], $actor);
+            }
+
+            return $return;
+        });
+    }
+
+    /**
+     * Issues the credit note for a return: its value first comes off whatever the customer still owes on that sale; the
+     * rest is paid back (cash or transfer), kept for an exchange, or paid back later. Or no credit at all (goods swapped,
+     * or kept by agreement), with the reason.
+     *
+     * @param  array{refund_method?: ?string, none?: bool, note?: ?string}  $data
+     */
+    public function credit(int $returnId, array $data, User $actor): SaleReturn
+    {
+        return DB::transaction(function () use ($returnId, $data, $actor) {
+            $r = SaleReturn::lockForUpdate()->findOrFail($returnId);
+            abort_unless($r->credit_status === 'pending', 422, $r->credit_status === 'issued' ? "Credit note {$r->credit_number} has already been issued for this return." : 'This return was closed with no credit.');
+
+            if (! empty($data['none'])) {
+                abort_if(blank($data['note'] ?? null), 422, 'Say why no credit is given.');
+                $r->update(['credit_status' => 'none', 'credited_at' => now(), 'credited_by' => $actor->id, 'credit_note' => $data['note']]);
+
+                return $r;
+            }
+
+            $sale = Sale::lockForUpdate()->findOrFail($r->sale_id);
+            $total = (int) $r->total;
+            $applied = $sale->status === 'completed' ? min($total, (int) $sale->balance_due) : 0;
+            $refund = $total - $applied;
+            $method = $data['refund_method'] ?? null;
+
+            if ($refund > 0 && ! in_array($method, ['cash', 'transfer', 'exchange', 'later'], true)) {
+                throw ValidationException::withMessages(['refund_method' => sprintf('%s must be handed back. Choose cash, transfer, exchange or pay back later.', number_format($refund / 100, 2))]);
+            }
+
+            // An exchange hands no money back: the value stays as credit on the customer's account for the replacement goods.
+            // "Later" hands nothing back yet either: the credit note stays open until it is settled on the Credit notes page.
+            $exchange = $refund > 0 && $method === 'exchange';
+            $later = $refund > 0 && $method === 'later';
+
+            $r->update([
+                'credit_status' => 'issued', 'credit_number' => $this->numbers->next($r->store_id, 'CN'), 'credited_at' => now(), 'credited_by' => $actor->id,
+                'credit_note' => $data['note'] ?? null,
+                'applied_to_balance' => $applied, 'refunded' => $exchange || $later ? 0 : $refund, 'exchange_credit' => $exchange ? $refund : 0,
+                'refund_method' => $refund > 0 ? $method : null,
+            ]);
+
+            $this->posting->creditNote($r, $actor);
 
             $due = $sale->balance_due - $applied;
             $sale->update([
@@ -113,7 +159,7 @@ class ReturnService
                 'payment_status' => $due === 0 ? 'paid' : ($sale->amount_paid > 0 ? 'partial' : 'unpaid'),
             ]);
 
-            return $return;
+            return $r->refresh();
         });
     }
 
@@ -127,6 +173,7 @@ class ReturnService
     {
         return DB::transaction(function () use ($returnId, $data, $actor) {
             $cn = SaleReturn::lockForUpdate()->findOrFail($returnId);
+            abort_unless($cn->credit_status === 'issued', 422, 'Issue the credit note for this return first.');
             $amount = (int) $data['amount'];
 
             if ($amount < 1 || $amount > $cn->open_amount) {

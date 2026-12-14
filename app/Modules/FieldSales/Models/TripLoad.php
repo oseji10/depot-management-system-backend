@@ -14,7 +14,9 @@ class TripLoad extends Model
 {
     use BelongsToStore;
 
-    protected $fillable = ['store_id', 'trip_id', 'kind', 'warehouse_id', 'user_id', 'note'];
+    protected $fillable = ['store_id', 'trip_id', 'kind', 'warehouse_id', 'user_id', 'note', 'topped_up_at'];
+
+    protected $casts = ['topped_up_at' => 'datetime'];
 
     public function lines(): HasMany
     {

@@ -15,7 +15,7 @@ use Illuminate\Validation\Rule;
 
 class SaleController extends Controller
 {
-    private const WITH = ['customer:id,name,phone,address', 'warehouse:id,name', 'branch:id,name', 'creator:id,name'];
+    private const WITH = ['customer:id,name,first_name,last_name,business_name,phone,address', 'warehouse:id,name', 'branch:id,name', 'creator:id,name'];
 
     public function __construct(private AccessScope $access, private SaleService $service)
     {
@@ -24,7 +24,7 @@ class SaleController extends Controller
     public function index(Request $request): JsonResponse
     {
         $rows = $this->filtered($request)
-            ->with(self::WITH)->withCount(['lines', 'returns', 'returns as open_credit_notes' => fn ($q) => $q->whereRaw('(total - applied_to_balance - refunded - settled) > 0')])
+            ->with(self::WITH)->withCount(['lines', 'returns', 'returns as open_credit_notes' => fn ($q) => $q->where('credit_status', 'issued')->whereRaw('(total - applied_to_balance - refunded - settled) > 0'), 'returns as awaiting_credit' => fn ($q) => $q->where('credit_status', 'pending')])
             ->orderByDesc('sold_at')->orderByDesc('id')
             ->paginate(min((int) $request->query('per_page', 25), 100));
 

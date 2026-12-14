@@ -372,6 +372,7 @@ class VanCorrectionsTest extends TestCase
         $trip = $this->issue($rep, 2)->assertCreated()->json('trip.id');            // test load: 24
         $test = \App\Modules\FieldSales\Models\TripLoad::withoutGlobalScopes()->where('trip_id', $trip)->value('id');
         DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['quantity' => 0]); // test stock cleared by hand
+        DB::table('trip_loads')->where('id', $test)->update(['created_at' => now()->subDay()]); // a day earlier, so the real load is its own
         $this->issue($rep, 3)->assertCreated();                                       // real load: 36
 
         $this->artisan('trips:delete-load', ['load' => $test, '--fix' => true])->assertSuccessful();
@@ -472,5 +473,131 @@ class VanCorrectionsTest extends TestCase
         $this->assertNull($this->getJson("/api/v1/stock-adjustments/{$ok}")->json('lines.0.short'));
         $this->postJson("/api/v1/stock-adjustments/{$ok}/approve")->assertOk();
         $this->assertSame(12, $this->onHand($this->w1->id, 'damaged'));
+    }
+
+    public function test_a_top_up_joins_the_same_days_load(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 2)->assertCreated()->json('trip.id');
+        $this->issue($rep, 1)->assertCreated();   // the same product again
+        $this->assertSame(36, $this->onHand($van->id));
+
+        Sanctum::actingAs($this->owner);
+        $r = $this->getJson("/api/v1/trips/{$trip}")->assertOk()->json();
+        $this->assertCount(1, $r['loads']);                      // one gate pass
+        $this->assertSame(36, $r['loads'][0]['lines'][0]['quantity']); // 2 + 1 crates on one line
+        $this->assertNotNull($r['loads'][0]['topped_up_at']);
+        $this->assertSame(36, collect($r['lines'])->firstWhere('product_id', $this->coke->id)['issued']);
+    }
+
+    public function test_a_return_comes_first_and_its_credit_note_after(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $customer = \App\Modules\Sales\Models\Customer::create(['store_id' => $this->store->id, 'name' => 'Ada Retail', 'phone' => '0811', 'credit_limit' => 5_000_000, 'is_active' => true]);
+        // 3 crates, 1 crate paid: 2 crates (₦12,400) still owed.
+        $saleId = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $customer->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 3]],
+            'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated()->json('id');
+        $lineId = DB::table('sale_lines')->where('sale_id', $saleId)->value('id');
+        $stock = $this->onHand($this->w1->id);
+        $sales = fn () => (int) DB::table('journal_lines as l')->join('accounts as a', 'a.id', '=', 'l.account_id')->where('a.store_id', $this->store->id)->where('a.role', 'sales')->sum(DB::raw('CAST(l.credit AS SIGNED) - CAST(l.debit AS SIGNED)'));
+        $before = $sales();
+
+        // The return: goods back on the shelf, nothing else yet.
+        $r = $this->postJson("/api/v1/sales/{$saleId}/returns", ['reason' => 'Wrong flavour', 'lines' => [['sale_line_id' => $lineId, 'quantity' => 1]]])->assertCreated()->json();
+        $this->assertStringStartsWith('RET-', $r['number']);
+        $this->assertSame('pending', $r['credit_status']);
+        $this->assertNull($r['credit_number']);
+        $this->assertSame(0, $r['open_amount']);
+        $this->assertSame($stock + 12, $this->onHand($this->w1->id));
+        $this->assertSame(1_240_000, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
+        $this->assertSame($before, $sales());
+        $this->assertSame(1, $this->getJson('/api/v1/returns/summary')->json('awaiting_credit'));
+        $this->assertCount(0, $this->getJson('/api/v1/returns?credit_notes=1')->json('data'));
+        $this->assertCount(1, $this->getJson('/api/v1/returns?credit=pending')->json('data'));
+        $this->postJson("/api/v1/returns/{$r['id']}/settle", ['method' => 'cash', 'amount' => 100])->assertStatus(422);
+
+        // The credit note: it comes off what they owe.
+        $cn = $this->postJson("/api/v1/returns/{$r['id']}/credit", [])->assertOk()->json();
+        $this->assertSame('issued', $cn['credit_status']);
+        $this->assertStringStartsWith('CN-', $cn['credit_number']);
+        $this->assertSame(620_000, $cn['applied_to_balance']);
+        $this->assertSame(620_000, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
+        $this->assertSame($before - 620_000, $sales());
+        $this->assertCount(1, $this->getJson('/api/v1/returns?credit_notes=1')->json('data'));
+        $this->postJson("/api/v1/returns/{$r['id']}/credit", [])->assertStatus(422); // only once
+
+        // Another return closed with no credit (swapped like for like): nothing changes but the stock.
+        $r2 = $this->postJson("/api/v1/sales/{$saleId}/returns", ['reason' => 'Swapped', 'lines' => [['sale_line_id' => $lineId, 'quantity' => 1]]])->assertCreated()->json('id');
+        $this->postJson("/api/v1/returns/{$r2}/credit", ['none' => true])->assertStatus(422);
+        $this->postJson("/api/v1/returns/{$r2}/credit", ['none' => true, 'note' => 'Swapped for Fanta'])->assertOk()->assertJsonPath('credit_status', 'none');
+        $this->assertSame(620_000, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
+        $this->assertSame($before - 620_000, $sales());
+        $statement = $this->getJson("/api/v1/customers/{$customer->id}/statement")->assertOk()->json();
+        $this->assertSame(620_000, $statement['closing']);
+    }
+
+    public function test_more_of_a_product_added_to_a_sale_joins_its_line(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+            'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated()->json('id');
+        $r = $this->postJson("/api/v1/sales/{$sale}/lines", ['lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
+            'payments' => [['method' => 'cash', 'amount' => 1_240_000]]])->assertOk()->json();
+        $this->assertCount(1, $r['lines']);
+        $this->assertSame(3, $r['lines'][0]['quantity']);
+        $this->assertSame(1_860_000, $r['lines'][0]['line_total']);
+        $this->assertSame(1_860_000, $r['total']);
+    }
+
+    public function test_stock_movements_read_in_variations_and_a_correction_adds_and_removes(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $adj = $this->postJson('/api/v1/stock-adjustments', ['warehouse_id' => $this->w1->id, 'kind' => 'adjustment', 'reason' => 'correction', 'lines' => [
+            ['product_id' => $this->coke->id, 'status' => 'saleable', 'quantity' => 24],
+            ['product_id' => $this->coke->id, 'status' => 'saleable', 'quantity' => -12],
+        ]])->assertCreated()->json('id');
+        $before = $this->onHand($this->w1->id);
+        $this->assertIsArray($this->getJson("/api/v1/stock-adjustments/{$adj}")->json('approvers'));
+        $this->postJson("/api/v1/stock-adjustments/{$adj}/approve")->assertOk();
+        $this->assertSame($before + 12, $this->onHand($this->w1->id));
+
+        $rows = $this->getJson("/api/v1/stock/movements?warehouse_id={$this->w1->id}")->assertOk()->json('data');
+        $texts = array_column($rows, 'quantity_text');
+        $this->assertContains('2 Crates', $texts);
+        $this->assertContains('1 Crate', $texts);
+    }
+
+    public function test_a_staff_charge_is_changed_with_its_reason_in_the_audit_log(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $emp = DB::table('employees')->insertGetId(['store_id' => $this->store->id, 'branch_id' => $this->w1->branch_id, 'staff_no' => 'EMP-9', 'name' => 'BAYO', 'basic_salary' => 5_000_000, 'status' => 'active', 'created_at' => now(), 'updated_at' => now()]);
+        $c = $this->postJson('/api/v1/staff-charges', ['employee_id' => $emp, 'reason' => 'damage', 'description' => 'Broke a crate', 'amount' => 500_000])->assertCreated()->json('id');
+
+        $this->putJson("/api/v1/staff-charges/{$c}", ['amount' => 600_000])->assertStatus(422); // a reason is required
+        $this->putJson("/api/v1/staff-charges/{$c}", ['amount' => 600_000, 'description' => 'Broke two crates', 'edit_reason' => 'Two crates, not one'])->assertOk()->assertJsonPath('amount', 600_000);
+
+        $this->postJson("/api/v1/staff-charges/{$c}/approve")->assertOk();
+        $receivable = fn () => (int) DB::table('journal_lines as l')->join('accounts as a', 'a.id', '=', 'l.account_id')->where('a.store_id', $this->store->id)->where('a.role', 'staff_receivable')->sum(DB::raw('CAST(l.debit AS SIGNED) - CAST(l.credit AS SIGNED)'));
+        $this->assertSame(600_000, $receivable());
+        $this->putJson("/api/v1/staff-charges/{$c}", ['amount' => 450_000, 'edit_reason' => 'Agreed to share the cost'])->assertOk()->assertJsonPath('amount', 450_000);
+        $this->assertSame(450_000, $receivable());
+        DB::table('staff_charges')->where('id', $c)->update(['recovered' => 300_000]);
+        $this->putJson("/api/v1/staff-charges/{$c}", ['amount' => 200_000, 'edit_reason' => 'x'])->assertStatus(422); // below what was recovered
+        $this->putJson("/api/v1/staff-charges/{$c}", ['employee_id' => $emp, 'edit_reason' => 'x'])->assertOk(); // employee is fixed once approved: ignored
+
+        $h = $this->getJson("/api/v1/staff-charges/{$c}/history")->assertOk()->json('data');
+        $this->assertSame('Agreed to share the cost', $h[0]['reason']);
+        $this->assertSame(['field' => 'amount', 'from' => 600_000, 'to' => 450_000], collect($h[0]['changes'])->firstWhere('field', 'amount'));
+        $this->assertSame('Two crates, not one', collect($h)->firstWhere('reason', 'Two crates, not one')['reason']);
+    }
+
+    public function test_the_receipt_carries_the_person_and_their_business(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $c = Customer::create(['store_id' => $this->store->id, 'first_name' => 'Musa', 'last_name' => 'Bello', 'business_name' => 'Bello Stores', 'type' => 'retail', 'credit_limit' => 0]);
+        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $c->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+            'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated()->json('id');
+        $r = $this->getJson("/api/v1/sales/{$sale}")->assertOk()->json('customer');
+        $this->assertSame(['Musa', 'Bello', 'Bello Stores'], [$r['first_name'], $r['last_name'], $r['business_name']]);
     }
 }

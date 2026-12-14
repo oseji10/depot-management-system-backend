@@ -84,6 +84,15 @@ class Qty
         return ($qty < 0 ? '-' : '').implode(' + ', $parts);
     }
 
+    /** In whole variations where that is exact ("10 Crates"); otherwise to two decimals, so nothing is hidden. */
+    public static function exact(Product $product, int $qty): string
+    {
+        $whole = self::text($product, $qty, true);
+        $part = self::text($product, $qty, false);
+
+        return $whole === $part ? $whole : $part;
+    }
+
     private static function count(int|float $n, string $name): string
     {
         $num = is_float($n) ? rtrim(rtrim(number_format($n, 2), '0'), '.') : number_format($n);

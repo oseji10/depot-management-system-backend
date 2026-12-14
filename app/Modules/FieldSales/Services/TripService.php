@@ -244,17 +244,38 @@ class TripService
                 $this->handTerminal($trip, $rep, $van, $terminalId ?: $kept);
             }
 
-            $load = TripLoad::create([
-                'store_id' => $van->store_id, 'trip_id' => $trip->id, 'kind' => 'issue', 'warehouse_id' => $from->id,
-                'user_id' => $actor->id, 'note' => $note,
-            ]);
+            // A top-up joins the trip's last load from the same warehouse, so the van carries one gate pass listing
+            // everything it was given (a product already on it has its quantity raised), not a new one per top-up.
+            // Only a load given the same day (in the depot's time zone): one from an earlier day stays its own gate pass.
+            $tz = \App\Modules\Organization\Models\Store::withoutGlobalScopes()->whereKey($van->store_id)->value('timezone') ?: config('app.timezone');
+            $load = $trip->wasRecentlyCreated ? null : TripLoad::where('trip_id', $trip->id)->where('kind', 'issue')
+                ->where('warehouse_id', $from->id)->orderByDesc('id')->lockForUpdate()->first();
+            if ($load && ! $load->created_at?->copy()->timezone($tz)->isSameDay(now()->timezone($tz))) {
+                $load = null;
+            }
+            if ($load) {
+                if ($note && $note !== $load->note) {
+                    $load->note = trim(($load->note ? $load->note.' / ' : '').$note);
+                }
+                $load->topped_up_at = now();
+                $load->save();
+            } else {
+                $load = TripLoad::create([
+                    'store_id' => $van->store_id, 'trip_id' => $trip->id, 'kind' => 'issue', 'warehouse_id' => $from->id,
+                    'user_id' => $actor->id, 'note' => $note,
+                ]);
+            }
 
             foreach ($this->toBaseUnits($lines, 'lines') as $productId => $base) {
-                $load->lines()->create(['product_id' => $productId, 'status' => 'saleable', 'quantity' => $base]);
+                $existing = $load->lines()->where('product_id', $productId)->where('status', 'saleable')->lockForUpdate()->first();
+                $existing ? $existing->increment('quantity', $base) : $load->lines()->create(['product_id' => $productId, 'status' => 'saleable', 'quantity' => $base]);
 
+                // Each top-up of a product on the same load is its own pair of movements.
+                $n = \App\Modules\Inventory\Models\StockMovement::withoutGlobalScopes()->where('idempotency_key', 'like', "tload:{$load->id}:{$productId}:%out")->count();
+                $key = "tload:{$load->id}:{$productId}".($n ? ":t{$n}" : '');
                 $meta = ['source' => $load, 'reference' => $trip->number, 'note' => $note, 'user_id' => $actor->id];
-                $this->stock->move($from, $productId, StockStatus::SALEABLE, -$base, 'trip_issue', [...$meta, 'idempotency_key' => "tload:{$load->id}:{$productId}:out"]);
-                $this->stock->move($van, $productId, StockStatus::SALEABLE, $base, 'trip_issue', [...$meta, 'idempotency_key' => "tload:{$load->id}:{$productId}:in"]);
+                $this->stock->move($from, $productId, StockStatus::SALEABLE, -$base, 'trip_issue', [...$meta, 'idempotency_key' => "{$key}:out"]);
+                $this->stock->move($van, $productId, StockStatus::SALEABLE, $base, 'trip_issue', [...$meta, 'idempotency_key' => "{$key}:in"]);
 
                 $line = TripLine::firstOrCreate(['trip_id' => $trip->id, 'product_id' => $productId]);
                 $line->increment('issued', $base);
@@ -508,7 +529,7 @@ class TripService
                 'paid_to' => $e->paid_to, 'description' => $e->description, 'status' => $e->status, 'date' => $e->expense_date->toDateString(),
             ])->values(),
             'loads' => $loads->map(fn (TripLoad $l) => [
-                'id' => $l->id, 'kind' => $l->kind, 'at' => $l->created_at, 'by' => $l->user?->name, 'warehouse' => $l->warehouse?->name, 'note' => $l->note,
+                'id' => $l->id, 'kind' => $l->kind, 'at' => $l->created_at, 'topped_up_at' => $l->topped_up_at ?? null, 'by' => $l->user?->name, 'warehouse' => $l->warehouse?->name, 'note' => $l->note,
                 'lines' => $l->lines->map(fn ($x) => ['product' => $x->product?->name, 'status' => $x->status, 'quantity' => $x->quantity])->values(),
             ])->values(),
         ];

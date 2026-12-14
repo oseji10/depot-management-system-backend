@@ -77,11 +77,14 @@ class CustomerFinanceController extends Controller
             $events->push(['at' => $p->paid_at, 'type' => 'payment', 'ref' => $p->sale?->number, 'note' => 'Payment ('.$p->method.')', 'debit' => 0, 'credit' => $p->amount, 'sale_id' => $p->sale_id]);
         }
 
-        foreach (SaleReturn::where('customer_id', $id)->get() as $r) {
-            $events->push(['at' => $r->returned_at, 'type' => 'credit_note', 'ref' => $r->number, 'note' => 'Goods returned', 'debit' => 0, 'credit' => $r->total, 'sale_id' => $r->sale_id]);
+        // Only returns whose credit note was issued change what the customer owes.
+        foreach (SaleReturn::where('customer_id', $id)->where('credit_status', 'issued')->get() as $r) {
+            $at = $r->credited_at ?? $r->returned_at;
+            $ref = $r->credit_number ?? $r->number;
+            $events->push(['at' => $at, 'type' => 'credit_note', 'ref' => $ref, 'note' => "Goods returned ({$r->number})", 'debit' => 0, 'credit' => $r->total, 'sale_id' => $r->sale_id]);
 
             if ($r->refunded > 0) {
-                $events->push(['at' => $r->returned_at, 'type' => 'refund', 'ref' => $r->number, 'note' => 'Money handed back ('.$r->refund_method.')', 'debit' => $r->refunded, 'credit' => 0, 'sale_id' => $r->sale_id]);
+                $events->push(['at' => $at, 'type' => 'refund', 'ref' => $ref, 'note' => 'Money handed back ('.$r->refund_method.')', 'debit' => $r->refunded, 'credit' => 0, 'sale_id' => $r->sale_id]);
             }
         }
 

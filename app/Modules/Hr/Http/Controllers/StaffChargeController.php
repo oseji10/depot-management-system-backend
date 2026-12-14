@@ -49,6 +49,34 @@ class StaffChargeController extends Controller
         return response()->json($this->service->create($employee, $data, $request->user())->load(['employee:id,name,staff_no']), 201);
     }
 
+    /** Change a charge; the reason goes in the audit log with what changed. */
+    public function update(Request $request, int $id): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $data = $request->validate([
+            'edit_reason' => ['required', 'string', 'max:255'],
+            'employee_id' => ['sometimes', 'integer'],
+            'reason' => ['sometimes', Rule::in(array_keys(StaffCharge::REASONS))],
+            'description' => ['sometimes', 'string', 'max:255'],
+            'product_id' => ['sometimes', 'nullable', 'integer', Rule::exists('products', 'id')->where('store_id', $storeId)],
+            'quantity' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:1000000'],
+            'unit_amount' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:100000000000'],
+            'amount' => ['sometimes', 'nullable', 'integer', 'min:1', 'max:100000000000'],
+            'installments' => ['sometimes', 'integer', 'min:1', 'max:36'],
+            'incident_on' => ['sometimes', 'nullable', 'date'],
+        ]);
+        StaffCharge::findOrFail($id); // in this business
+
+        $charge = $this->service->update($id, collect($data)->except('edit_reason')->all(), $data['edit_reason'], $request->user());
+
+        return response()->json($charge->load(['employee:id,name,staff_no', 'product:id,name']));
+    }
+
+    public function history(int $id): JsonResponse
+    {
+        return response()->json(['data' => $this->service->history(StaffCharge::findOrFail($id))]);
+    }
+
     public function approve(Request $request, int $id): JsonResponse
     {
         return response()->json($this->service->approve($id, $request->user()));

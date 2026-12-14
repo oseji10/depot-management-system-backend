@@ -386,7 +386,8 @@ class ProductController extends Controller
                 'source_type' => $m->source_type ? class_basename($m->source_type) : null, 'source_id' => $m->source_id,
                 'product' => $p ? [
                     'id' => $p->id, 'name' => $p->name, 'sku' => $p->sku, 'base_unit' => $p->kind === 'regular' ? null : $p->baseUnit?->name,
-                    'packs' => $p->units->where('is_active', true)->where('is_base', false)->where('is_group', false)->filter(fn ($u) => $u->unit)->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit->name, 'factor' => $u->factor], $p->kind === 'regular'))->values(),
+                    // A Regular product counted in real singles (bottles) is a plain count of them; only one counted in hidden pieces is shown in its pack.
+                    'packs' => $p->kind === 'regular' && ! \App\Support\Qty::isPiece($p->baseUnit?->name) ? [] : $p->units->where('is_active', true)->where('is_base', false)->where('is_group', false)->filter(fn ($u) => $u->unit)->map(fn ($u) => \App\Support\Qty::pack(['name' => $u->unit->name, 'factor' => $u->factor], $p->kind === 'regular'))->values(),
                 ] : null,
             ];
         })->values();

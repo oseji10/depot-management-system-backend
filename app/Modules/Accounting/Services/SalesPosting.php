@@ -82,19 +82,33 @@ class SalesPosting
      *   refund   Dr Trade Receivables / Cr Cash on Hand (cash) or Bank (transfer)    -- only when money is handed back
      * Net effect on what the customer owes: down by the part taken off their balance.
      */
-    public function saleReturn(SaleReturn $r, User $actor): void
+    /** Goods back on the shelf:  Dr Inventory / Cr Cost of sales. */
+    public function saleReturnGoods(SaleReturn $r, User $actor): void
     {
-        $base = ['date' => $r->returned_at->toDateString(), 'branch_id' => $r->branch_id, 'source' => $r, 'user_id' => $actor->id];
+        if ((int) $r->cogs_back <= 0) {
+            return;
+        }
+        $this->ledger->post($r->store_id, [
+            'date' => $r->returned_at->toDateString(), 'branch_id' => $r->branch_id, 'source' => $r, 'user_id' => $actor->id,
+            'memo' => "Return {$r->number}", 'posting_key' => "salereturn-goods:{$r->id}", 'lines' => [
+                ['account' => 'inventory', 'debit' => $r->cogs_back],
+                ['account' => 'cogs', 'credit' => $r->cogs_back],
+            ],
+        ]);
+    }
 
-        $this->ledger->post($r->store_id, [...$base, 'memo' => "Credit note {$r->number}", 'posting_key' => "salereturn:{$r->id}", 'lines' => [
+    /** The credit note:  Dr Sales / Cr Trade Receivables, then any money paid back at once:  Dr Receivables / Cr Cash or Bank. */
+    public function creditNote(SaleReturn $r, User $actor): void
+    {
+        $base = ['date' => ($r->credited_at ?? now())->toDateString(), 'branch_id' => $r->branch_id, 'source' => $r, 'user_id' => $actor->id];
+
+        $this->ledger->post($r->store_id, [...$base, 'memo' => "Credit note {$r->credit_number} for return {$r->number}", 'posting_key' => "salereturn:{$r->id}", 'lines' => [
             ['account' => 'sales', 'debit' => $r->total],
             ['account' => 'receivables', 'credit' => $r->total],
-            ['account' => 'inventory', 'debit' => $r->cogs_back],
-            ['account' => 'cogs', 'credit' => $r->cogs_back],
         ]]);
 
         if ($r->refunded > 0) {
-            $this->ledger->post($r->store_id, [...$base, 'memo' => "Refund on {$r->number} ({$r->refund_method})", 'posting_key' => "salereturn-refund:{$r->id}", 'lines' => [
+            $this->ledger->post($r->store_id, [...$base, 'memo' => "Refund on {$r->credit_number} ({$r->refund_method})", 'posting_key' => "salereturn-refund:{$r->id}", 'lines' => [
                 ['account' => 'receivables', 'debit' => $r->refunded],
                 ['account' => $r->refund_method === 'cash' ? 'cash' : 'bank', 'credit' => $r->refunded],
             ]]);
@@ -106,7 +120,7 @@ class SalesPosting
     {
         $this->ledger->post($cn->store_id, [
             'date' => $s->settled_at->toDateString(), 'branch_id' => $cn->branch_id, 'source' => $s, 'user_id' => $actor->id,
-            'memo' => "Paid back on credit note {$cn->number} ({$s->method})", 'posting_key' => "cnsettle:{$s->id}",
+            'memo' => "Paid back on credit note ".($cn->credit_number ?? $cn->number)." ({$s->method})", 'posting_key' => "cnsettle:{$s->id}",
             'lines' => [
                 ['account' => 'receivables', 'debit' => $s->amount],
                 ['account' => $s->method === 'cash' ? 'cash' : ($s->account_id ? (int) $s->account_id : 'bank'), 'credit' => $s->amount],

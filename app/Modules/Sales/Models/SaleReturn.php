@@ -20,7 +20,7 @@ class SaleReturn extends Model
 
     protected function casts(): array
     {
-        return ['returned_at' => 'datetime'];
+        return ['returned_at' => 'datetime', 'credited_at' => 'datetime'];
     }
 
     /**
@@ -29,6 +29,11 @@ class SaleReturn extends Model
      */
     public function getOpenAmountAttribute(): int
     {
+        // A return whose credit note is not issued yet (or that gets none) owes nothing yet.
+        if (($this->credit_status ?? 'issued') !== 'issued') {
+            return 0;
+        }
+
         return max(0, (int) $this->total - (int) $this->applied_to_balance - (int) $this->refunded - (int) ($this->settled ?? 0));
     }
 
@@ -56,6 +61,12 @@ class SaleReturn extends Model
     public function creator(): BelongsTo
     {
         return $this->belongsTo(User::class, 'created_by');
+    }
+
+    /** Who issued the credit note (or closed the return with no credit). */
+    public function creditor(): BelongsTo
+    {
+        return $this->belongsTo(User::class, 'credited_by');
     }
 
     public function lines(): HasMany

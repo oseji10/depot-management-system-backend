@@ -225,6 +225,17 @@ class StockController extends Controller
             ->orderByDesc('occurred_at')->orderByDesc('id')
             ->paginate(min((int) $request->query('per_page', 25), 100));
 
+        // So quantities read "10 Crates", never pieces. Whole variations, unless that would hide part of the movement.
+        $products = \App\Modules\Catalogue\Models\Product::withoutGlobalScopes()->with('units.unit')
+            ->whereIn('id', $rows->getCollection()->pluck('product_id')->unique()->all())->get()->keyBy('id');
+        $rows->setCollection($rows->getCollection()->map(function ($m) use ($products) {
+            $row = $m->toArray();
+            $p = $products[$m->product_id] ?? null;
+            $row['quantity_text'] = $p ? \App\Support\Qty::exact($p, abs((int) $m->quantity)) : number_format(abs((int) $m->quantity));
+
+            return $row;
+        }));
+
         return response()->json($rows);
     }
 
