@@ -600,4 +600,24 @@ class VanCorrectionsTest extends TestCase
         $r = $this->getJson("/api/v1/sales/{$sale}")->assertOk()->json('customer');
         $this->assertSame(['Musa', 'Bello', 'Bello Stores'], [$r['first_name'], $r['last_name'], $r['business_name']]);
     }
+
+    public function test_loads_given_before_top_ups_joined_are_put_together(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 2)->assertCreated()->json('trip.id');
+        // Made before top-ups joined the day's load: a second load of its own.
+        $first = \App\Modules\FieldSales\Models\TripLoad::withoutGlobalScopes()->where('trip_id', $trip)->firstOrFail();
+        $second = \App\Modules\FieldSales\Models\TripLoad::withoutGlobalScopes()->create(['store_id' => $first->store_id, 'trip_id' => $trip, 'kind' => 'issue', 'warehouse_id' => $first->warehouse_id, 'user_id' => $first->user_id]);
+        $second->lines()->create(['product_id' => $this->coke->id, 'status' => 'saleable', 'quantity' => 12]);
+        DB::table('stock_movements')->where('source_id', $first->id)->where('quantity', 24)->limit(1)->update(['source_id' => $second->id]);
+
+        $this->artisan('trips:merge-loads', ['trip' => $trip])->assertSuccessful();
+        $this->assertDatabaseHas('trip_loads', ['id' => $second->id]);
+        $this->artisan('trips:merge-loads', ['trip' => $trip, '--fix' => true])->assertSuccessful();
+        $this->assertDatabaseMissing('trip_loads', ['id' => $second->id]);
+        $this->assertSame(36, (int) DB::table('trip_load_lines')->where('trip_load_id', $first->id)->sum('quantity'));
+        $this->assertSame(0, DB::table('stock_movements')->where('source_id', $second->id)->count());
+        Sanctum::actingAs($this->owner);
+        $this->assertCount(1, $this->getJson("/api/v1/trips/{$trip}")->json('loads'));
+    }
 }
