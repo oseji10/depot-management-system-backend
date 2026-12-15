@@ -20,21 +20,28 @@ class NotificationController extends Controller
     public function index(Request $request): JsonResponse
     {
         $user = $request->user();
+        $this->access = app(AccessScope::class); // this request's view (the controller can outlive a request)
 
-        // Head-office users see the business's alerts whichever branch they are looking at in the switcher; staff tied to a
-        // branch do not (the alerts are about the whole business).
-        if ($user->is_super_admin && ! $this->access->storeId() || $this->access->isBranchLocked()) {
+        if ($user->is_super_admin && ! $this->access->storeId()) {
             return response()->json(['data' => [], 'unread' => 0]);
         }
 
+        // The branch being looked at (picked in the switcher, or the one a branch login works in); null = all branches.
+        $branch = $this->access->branchId();
         $storeId = $this->access->requireStoreId();
-        // The alerts are worked out for the whole business, not just the branch picked in the switcher.
+        // The alerts are worked out for the whole business and for each branch, whatever is picked in the switcher.
         $this->access->widenToWholeBusiness();
         $this->service->refresh($storeId);
 
         $read = DB::table('notification_reads')->where('user_id', $user->id)->pluck('notification_id')->flip();
 
-        $rows = DB::table('app_notifications')->where('store_id', $storeId)->orderByDesc('id')->limit(80)->get()
+        // One branch: that branch's alerts, plus the few about the business itself (its subscription). All branches: the
+        // whole business's alerts (totals across branches), not each branch's again.
+        $rows = DB::table('app_notifications')->where('store_id', $storeId)
+            ->when($branch,
+                fn ($q) => $q->where(fn ($w) => $w->where('branch_id', $branch)->orWhere(fn ($x) => $x->whereNull('branch_id')->where('kind', 'billing'))),
+                fn ($q) => $q->whereNull('branch_id'))
+            ->orderByDesc('id')->limit(80)->get()
             ->filter(fn ($n) => $n->permission === null || $user->can($n->permission))->take(30)->values()
             ->map(fn ($n) => [
                 'id' => $n->id, 'kind' => $n->kind, 'severity' => $n->severity, 'title' => $n->title, 'body' => $n->body, 'url' => $n->url,
@@ -49,8 +56,9 @@ class NotificationController extends Controller
         $data = $request->validate(['ids' => ['sometimes', 'array', 'max:100'], 'ids.*' => ['integer'], 'all' => ['sometimes', 'boolean']]);
         $storeId = $this->access->requireStoreId();
 
+        $branch = $this->access->branchId();
         $ids = ! empty($data['all'])
-            ? DB::table('app_notifications')->where('store_id', $storeId)->pluck('id')
+            ? DB::table('app_notifications')->where('store_id', $storeId)->when($branch, fn ($q) => $q->where(fn ($w) => $w->where('branch_id', $branch)->orWhereNull('branch_id')), fn ($q) => $q->whereNull('branch_id'))->pluck('id')
             : DB::table('app_notifications')->where('store_id', $storeId)->whereIn('id', $data['ids'] ?? [])->pluck('id');
 
         foreach ($ids as $id) {

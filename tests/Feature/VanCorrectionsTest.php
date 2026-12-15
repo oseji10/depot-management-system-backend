@@ -620,4 +620,54 @@ class VanCorrectionsTest extends TestCase
         Sanctum::actingAs($this->owner);
         $this->assertCount(1, $this->getJson("/api/v1/trips/{$trip}")->json('loads'));
     }
+
+    public function test_a_second_branch_works_for_moving_salesmen_transfers_and_loading(): void
+    {
+        $b1 = $this->w1->branch_id;
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Gwags', 'code' => 'GWG', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $w2 = Warehouse::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $b2, 'name' => 'Gwags WH', 'code' => 'GWH', 'type' => 'main', 'is_active' => true]);
+        [$rep, $van] = $this->rep();
+
+        // The owner, looking at branch 1, moves the van salesman to branch 2; the branch list offers both.
+        $this->assertCount(2, $this->withHeaders(['X-Branch-Id' => (string) $b1])->getJson('/api/v1/branches-choices')->json('data'));
+        $this->withHeaders(['X-Branch-Id' => (string) $b1])->putJson("/api/v1/reps/{$rep->id}", ['branch_id' => $b2])->assertOk();
+        $this->assertSame($b2, $van->fresh()->branch_id);
+        $this->assertSame($b2, $rep->fresh()->branch_id);
+        $this->withHeaders(['X-Branch-Id' => ''])->putJson("/api/v1/reps/{$rep->id}", ['branch_id' => 99999])->assertStatus(422);
+
+        // A store manager who works in branch 1 only sends stock to branch 2's warehouse.
+        $m = $this->staff('depot_manager', 'manager@a.test');
+        $m->forceFill(['branch_id' => $b1])->save();
+        Sanctum::actingAs($m->fresh());
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $names = array_column($this->withHeaders(['X-Branch-Id' => ''])->getJson('/api/v1/stock-transfers/destinations')->assertOk()->json('data'), 'name');
+        $this->assertContains('Gwags WH', $names);
+        $this->assertNotContains("Musa's van", $names);
+        $this->postJson('/api/v1/stock-transfers', ['from_warehouse_id' => $this->w1->id, 'to_warehouse_id' => $w2->id, 'lines' => [['product_id' => $this->coke->id, 'quantity' => 48]]])->assertCreated();
+        $this->assertSame(48, $this->onHand($w2->id));
+        $this->postJson('/api/v1/stock-transfers', ['from_warehouse_id' => $w2->id, 'to_warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'quantity' => 12]]])->assertStatus(404); // not from another branch's warehouse
+
+        // The van salesman (now in branch 2) is loaded from branch 1's warehouse too.
+        Sanctum::actingAs($this->owner);
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->postJson('/api/v1/trips/issue', ['rep_id' => $rep->id, 'from_warehouse_id' => $this->w1->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]]])->assertCreated()->assertJsonPath('trip.branch_id', $b2);
+        $this->postJson('/api/v1/trips/issue', ['rep_id' => $rep->id, 'from_warehouse_id' => $w2->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]]])->assertCreated();
+        $this->assertSame(24, $this->onHand($van->id));
+        // Stock out: cannot be moved back now.
+        $this->putJson("/api/v1/reps/{$rep->id}", ['branch_id' => $b1])->assertStatus(422);
+    }
+
+    public function test_an_unused_proforma_is_deleted_for_good(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $id = DB::table('proformas')->insertGetId(['store_id' => $this->store->id, 'branch_id' => $this->w1->branch_id, 'number' => 'PRO-000099', 'status' => 'sent', 'customer_name' => 'Ade',
+            'issued_on' => now()->toDateString(), 'subtotal' => 620_000, 'discount' => 0, 'delivery_fee' => 0, 'total' => 620_000, 'created_by' => $this->owner->id, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('proforma_lines')->insert(['proforma_id' => $id, 'store_id' => $this->store->id, 'product_id' => $this->coke->id, 'unit_id' => $this->crate, 'description' => 'Coke', 'quantity' => 1, 'unit_price' => 620_000, 'line_total' => 620_000, 'created_at' => now(), 'updated_at' => now()]);
+        $this->deleteJson("/api/v1/proformas/{$id}")->assertNoContent();
+        $this->assertDatabaseMissing('proformas', ['id' => $id]);
+        $this->assertDatabaseMissing('proforma_lines', ['proforma_id' => $id]);
+        $this->postJson("/api/v1/proformas/{$id}/status", ['status' => 'sent'])->assertNotFound()->assertJsonPath('message', 'This record could not be found. It may have been deleted, or it belongs to another branch: refresh the page or pick its branch.');
+    }
 }

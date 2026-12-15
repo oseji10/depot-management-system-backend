@@ -35,14 +35,22 @@ class NotificationService
         $today = now()->toDateString();
         $this->fresh = [];
 
+        // The whole business (shown when looking at all branches, and emailed), then each branch on its own (shown when
+        // that branch is picked in the switcher, never emailed: the business digest already covers it).
         $this->milestones($storeId, $today);
         $this->attention($storeId, $today);
         $this->billing($storeId);
+        $digest = $this->fresh;
 
-        if ($this->fresh !== []) {
-            app(NotificationEmailer::class)->digest($storeId, $this->fresh);
-            $this->fresh = [];
+        foreach (DB::table('branches')->where('store_id', $storeId)->where('is_active', true)->whereNull('deleted_at')->pluck('id') as $branchId) {
+            $this->milestones($storeId, $today, (int) $branchId);
+            $this->attention($storeId, $today, (int) $branchId);
         }
+
+        if ($digest !== []) {
+            app(NotificationEmailer::class)->digest($storeId, $digest);
+        }
+        $this->fresh = [];
     }
 
     /** The subscription is about to end, or has ended and the account is read-only. Only people who manage the business see it. */
@@ -75,9 +83,9 @@ class NotificationService
         }
     }
 
-    private function milestones(int $storeId, string $today): void
+    private function milestones(int $storeId, string $today, ?int $branch = null): void
     {
-        $done = fn () => Sale::where('status', 'completed');
+        $done = fn () => Sale::where('status', 'completed')->when($branch, fn ($q) => $q->where('sales.branch_id', $branch));
         $day = (int) $done()->where('sold_at', '>=', $today)->sum('total') / 100;
         $month = (int) $done()->where('sold_at', '>=', now()->startOfMonth()->toDateString())->sum('total') / 100;
 
@@ -85,7 +93,7 @@ class NotificationService
             $crossed = collect($steps)->filter(fn ($s) => $total >= $s)->last();
 
             if ($crossed) {
-                $this->add($storeId, [
+                $this->add($storeId, $branch, [
                     'kind' => 'milestone', 'severity' => 'success', 'permission' => 'sales.view', 'url' => '/reports',
                     'title' => '₦'.number_format($crossed).' in sales '.$label.'!',
                     'body' => 'You have sold ₦'.number_format($total).' '.$label.'. Keep it going.',
@@ -95,59 +103,67 @@ class NotificationService
         }
     }
 
-    private function attention(int $storeId, string $today): void
+    private function attention(int $storeId, string $today, ?int $branch = null): void
     {
+        $in = fn ($q, string $table) => $q->when($branch, fn ($w) => $w->where("{$table}.branch_id", $branch));
         $saleable = StockBalance::query()->selectRaw('COALESCE(SUM(stock_balances.quantity), 0)')
             ->whereColumn('stock_balances.warehouse_id', 'reorder_levels.warehouse_id')->whereColumn('stock_balances.product_id', 'reorder_levels.product_id')
             ->where('stock_balances.status', 'saleable');
-        $low = ReorderLevel::query()->addSelect(['saleable' => $saleable])->get()->filter(fn ($r) => (int) $r->saleable < $r->min_quantity)->count();
+        $low = $in(ReorderLevel::query(), 'reorder_levels')->addSelect(['saleable' => $saleable])->get()->filter(fn ($r) => (int) $r->saleable < $r->min_quantity)->count();
 
         if ($low > 0) {
-            $this->add($storeId, ['kind' => 'stock', 'severity' => 'warning', 'permission' => 'inventory.view', 'url' => '/stock/reorder', 'dedupe_key' => "lowstock:{$today}",
+            $this->add($storeId, $branch, ['kind' => 'stock', 'severity' => 'warning', 'permission' => 'inventory.view', 'url' => '/stock/reorder', 'dedupe_key' => "lowstock:{$today}",
                 'title' => "{$low} product".($low === 1 ? ' is' : 's are').' running low', 'body' => 'Stock is below the reorder level. Time to place an order.']);
         }
 
-        $expired = (int) StockBatch::where('quantity', '>', 0)->where('expiry_date', '<', $today)->sum('quantity');
-        $soon = (int) StockBatch::where('quantity', '>', 0)->whereBetween('expiry_date', [$today, now()->addDays(30)->toDateString()])->sum('quantity');
+        $expired = (int) $in(StockBatch::query(), 'stock_batches')->where('quantity', '>', 0)->where('expiry_date', '<', $today)->sum('quantity');
+        $soon = (int) $in(StockBatch::query(), 'stock_batches')->where('quantity', '>', 0)->whereBetween('expiry_date', [$today, now()->addDays(30)->toDateString()])->sum('quantity');
 
         if ($expired > 0 || $soon > 0) {
-            $this->add($storeId, ['kind' => 'expiry', 'severity' => $expired > 0 ? 'alert' : 'warning', 'permission' => 'inventory.view', 'url' => '/stock/expiry', 'dedupe_key' => "expiry:{$today}",
+            $this->add($storeId, $branch, ['kind' => 'expiry', 'severity' => $expired > 0 ? 'alert' : 'warning', 'permission' => 'inventory.view', 'url' => '/stock/expiry', 'dedupe_key' => "expiry:{$today}",
                 'title' => $expired > 0 ? number_format($expired).' units have expired' : number_format($soon).' units expire within 30 days',
                 'body' => $expired > 0 ? 'Expired stock cannot be sold. Write it off or return it.' : 'Sell the oldest stock first.']);
         }
 
-        $expiredDocs = VehicleDocument::whereNotNull('expires_on')->where('expires_on', '<', $today)->count();
-        $soonDocs = VehicleDocument::whereBetween('expires_on', [$today, now()->addDays(30)->toDateString()])->count();
+        $vehicles = fn ($q) => $q->when($branch, fn ($w) => $w->whereIn('vehicle_id', DB::table('vehicles')->where('branch_id', $branch)->select('id')));
+        $expiredDocs = $vehicles(VehicleDocument::query())->whereNotNull('expires_on')->where('expires_on', '<', $today)->count();
+        $soonDocs = $vehicles(VehicleDocument::query())->whereBetween('expires_on', [$today, now()->addDays(30)->toDateString()])->count();
 
         if ($expiredDocs > 0 || $soonDocs > 0) {
-            $this->add($storeId, ['kind' => 'fleet', 'severity' => $expiredDocs > 0 ? 'alert' : 'warning', 'permission' => 'vehicles.view', 'url' => '/vehicles', 'dedupe_key' => "vdocs:{$today}",
+            $this->add($storeId, $branch, ['kind' => 'fleet', 'severity' => $expiredDocs > 0 ? 'alert' : 'warning', 'permission' => 'vehicles.view', 'url' => '/vehicles', 'dedupe_key' => "vdocs:{$today}",
                 'title' => $expiredDocs > 0 ? "{$expiredDocs} vehicle paper".($expiredDocs === 1 ? ' has' : 's have').' expired' : "{$soonDocs} vehicle paper".($soonDocs === 1 ? ' expires' : 's expire').' soon',
                 'body' => 'Renew insurance, roadworthiness and licences before the trucks go out.']);
         }
 
-        $issues = SyncIssue::where('status', 'open')->count();
+        $issues = $in(SyncIssue::query(), 'sync_issues')->where('status', 'open')->count();
 
         if ($issues > 0) {
-            $this->add($storeId, ['kind' => 'sync', 'severity' => 'warning', 'permission' => 'trips.view', 'url' => '/field/issues', 'dedupe_key' => "sync:{$today}",
+            $this->add($storeId, $branch, ['kind' => 'sync', 'severity' => 'warning', 'permission' => 'trips.view', 'url' => '/field/issues', 'dedupe_key' => "sync:{$today}",
                 'title' => "{$issues} offline sale".($issues === 1 ? '' : 's').' need attention', 'body' => 'A van salesman’s phone sent something the depot could not accept.']);
         }
 
-        $pending = StaffCharge::where('status', 'pending')->count();
+        $pending = $in(StaffCharge::query(), 'staff_charges')->where('status', 'pending')->count();
 
         if ($pending > 0) {
-            $this->add($storeId, ['kind' => 'approval', 'severity' => 'info', 'permission' => 'staff-charges.approve', 'url' => '/staff-charges', 'dedupe_key' => "charges:{$pending}",
+            $this->add($storeId, $branch, ['kind' => 'approval', 'severity' => 'info', 'permission' => 'staff-charges.approve', 'url' => '/staff-charges', 'dedupe_key' => "charges:{$pending}",
                 'title' => "{$pending} staff charge".($pending === 1 ? '' : 's').' awaiting approval', 'body' => 'Approve them so they are taken from the next salary.']);
         }
 
-        foreach (PayrollRun::where('status', 'draft')->get() as $run) {
-            $this->add($storeId, ['kind' => 'payroll', 'severity' => 'info', 'permission' => 'payroll.approve', 'url' => "/payroll/view?id={$run->id}", 'dedupe_key' => "payroll-draft:{$run->id}",
+        foreach ($in(PayrollRun::query(), 'payroll_runs')->where('status', 'draft')->get() as $run) {
+            $this->add($storeId, $branch, ['kind' => 'payroll', 'severity' => 'info', 'permission' => 'payroll.approve', 'url' => "/payroll/view?id={$run->id}", 'dedupe_key' => "payroll-draft:{$run->id}",
                 'title' => "Payroll for {$run->period} is waiting for approval", 'body' => 'Check the payslips, then approve the run.']);
         }
     }
 
-    private function add(int $storeId, array $n): void
+    private function add(int $storeId, int|array|null $branch, array $n = []): void
     {
-        $created = DB::table('app_notifications')->insertOrIgnore([...$n, 'store_id' => $storeId, 'created_at' => now(), 'updated_at' => now()]);
+        if (is_array($branch)) { // add($storeId, [...]) for the whole business
+            [$n, $branch] = [$branch, null];
+        }
+        if ($branch) {
+            $n['dedupe_key'] = substr($n['dedupe_key'], 0, 110).":b{$branch}";
+        }
+        $created = DB::table('app_notifications')->insertOrIgnore([...$n, 'store_id' => $storeId, 'branch_id' => $branch, 'created_at' => now(), 'updated_at' => now()]);
 
         if ($created) {
             $this->fresh[] = $n;

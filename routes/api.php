@@ -120,6 +120,7 @@ Route::prefix('v1')->group(function () {
         });
 
         Route::get('branches', [BranchController::class, 'index'])->middleware('can:branches.view');
+        Route::get('branches-choices', [BranchController::class, 'choices']);
         Route::post('branches', [BranchController::class, 'store'])->middleware('can:branches.create');
         Route::get('branches/{branch}', [BranchController::class, 'show'])->middleware('can:branches.view');
         Route::put('branches/{branch}', [BranchController::class, 'update'])->middleware('can:branches.update');
@@ -222,6 +223,7 @@ Route::prefix('v1')->group(function () {
         Route::post('stock-adjustments/{id}/reject', [StockAdjustmentController::class, 'reject'])->middleware('can:inventory.approve');
 
         Route::get('stock-transfers', [StockTransferController::class, 'index'])->middleware('can:inventory.view');
+        Route::get('stock-transfers/destinations', [StockTransferController::class, 'destinations'])->middleware('can:inventory.transfer');
         Route::post('stock-transfers', [StockTransferController::class, 'store'])->middleware('can:inventory.transfer');
         Route::get('stock-transfers/{id}', [StockTransferController::class, 'show'])->middleware('can:inventory.view');
 

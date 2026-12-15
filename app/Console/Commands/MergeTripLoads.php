@@ -36,13 +36,21 @@ class MergeTripLoads extends Command
         }
 
         $merged = 0;
+        $found = 0;
+        $this->line(sprintf('Looking at %d trip(s)%s.', $trips->count(), $arg ? '' : ($this->option('all') ? ', open and checked in' : ' still on the road (add --all for checked-in trips too)')));
         foreach ($trips as $trip) {
             $tz = DB::table('stores')->where('id', $trip->store_id)->value('timezone') ?: config('app.timezone');
             $groups = TripLoad::withoutGlobalScopes()->with('lines')->where('trip_id', $trip->id)->where('kind', 'issue')->orderBy('id')->get()
                 ->groupBy(fn ($l) => $l->warehouse_id.'|'.$l->created_at->copy()->timezone($tz)->toDateString())
                 ->filter(fn ($g) => $g->count() > 1);
 
+            if ($arg && $groups->isEmpty()) {
+                foreach (TripLoad::withoutGlobalScopes()->where('trip_id', $trip->id)->orderBy('id')->get() as $l) {
+                    $this->line(sprintf('  %s load #%d: %s, from warehouse %d, %s', $trip->number, $l->id, $l->kind, $l->warehouse_id, $l->created_at->copy()->timezone($tz)->format('d M Y H:i')));
+                }
+            }
             foreach ($groups as $group) {
+                $found++;
                 $first = $group->first();
                 $rest = $group->slice(1);
                 $this->line(sprintf('%s: load #%d (%s) takes in %s', $trip->number, $first->id, $first->created_at->copy()->timezone($tz)->format('d M H:i'),
@@ -71,7 +79,11 @@ class MergeTripLoads extends Command
             }
         }
 
-        $this->info($this->option('fix') ? "Put together: {$merged} day(s) of loads." : 'Nothing changed. Run again with --fix to put them together.');
+        if ($found === 0) {
+            $this->info('Nothing to put together: no trip here has two loads from the same warehouse on the same day.');
+        } else {
+            $this->info($this->option('fix') ? "Put together: {$merged} day(s) of loads." : "{$found} to put together. Nothing changed yet: run again with --fix.");
+        }
 
         return self::SUCCESS;
     }

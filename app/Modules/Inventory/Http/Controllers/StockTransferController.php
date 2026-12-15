@@ -38,6 +38,21 @@ class StockTransferController extends Controller
         return response()->json($rows);
     }
 
+    /** Where stock can be sent: every active warehouse of the business, each branch's included (vans are loaded through trips). */
+    public function destinations(): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $names = DB::table('branches')->where('store_id', $storeId)->pluck('name', 'id');
+
+        return response()->json(['data' => $this->destinationQuery($storeId)->orderBy('branch_id')->orderBy('name')->get(['id', 'name', 'branch_id', 'type'])
+            ->map(fn ($w) => ['id' => $w->id, 'name' => $w->name, 'branch_id' => $w->branch_id, 'branch' => $names[$w->branch_id] ?? null])]);
+    }
+
+    private function destinationQuery(int $storeId)
+    {
+        return Warehouse::withoutGlobalScopes()->where('store_id', $storeId)->where('is_active', true)->whereNull('deleted_at')->where('type', '<>', 'van');
+    }
+
     public function show(int $id): JsonResponse
     {
         return response()->json($this->visible()->with([...self::WITH, 'lines.product:id,name,sku'])->findOrFail($id));
@@ -56,9 +71,11 @@ class StockTransferController extends Controller
             'lines.*.quantity' => ['required', 'integer', 'min:1', 'max:1000000'],
         ]);
 
-        // Both lookups are scoped: a branch-level user cannot send to or from a warehouse outside their branch.
+        // Stock leaves a warehouse the person works in (scoped), and may go to any warehouse of the business, including
+        // another branch's: the receiving branch sees the transfer on its own list.
         $from = Warehouse::findOrFail($data['from_warehouse_id']);
-        $to = Warehouse::findOrFail($data['to_warehouse_id']);
+        $to = Warehouse::findOr($data['to_warehouse_id'], fn () => $this->destinationQuery($storeId)->find($data['to_warehouse_id']))
+            ?? throw ValidationException::withMessages(['to_warehouse_id' => 'Choose a warehouse of this business to send the stock to.']);
 
         if (! $from->is_active || ! $to->is_active) {
             throw ValidationException::withMessages(['to_warehouse_id' => 'Both warehouses must be active.']);
@@ -79,11 +96,14 @@ class StockTransferController extends Controller
 
                 $this->stock->move($from, $line['product_id'], StockStatus::SALEABLE, -$line['quantity'], 'transfer_out',
                     [...$meta, 'idempotency_key' => "trf:{$transfer->id}:{$line['product_id']}:out"]);
-                $this->stock->move($to, $line['product_id'], StockStatus::SALEABLE, $line['quantity'], 'transfer_in',
-                    [...$meta, 'idempotency_key' => "trf:{$transfer->id}:{$line['product_id']}:in"]);
+                // Arriving in another branch's warehouse is a write into that branch: allowed here, for the receiving side only.
+                $in = fn () => $this->stock->move($to, $line['product_id'], StockStatus::SALEABLE, $line['quantity'], 'transfer_in',
+                    [...$meta, 'idempotency_key' => "trf:{$transfer->id}:{$line['product_id']}:in", 'user_id' => $request->user()->id]);
+                $to->branch_id === $from->branch_id ? $in() : $this->access->withoutScope($in);
             }
 
-            $this->posting->transfer($transfer->load('lines'), $from, $to, $request->user());
+            $post = fn () => $this->posting->transfer($transfer->load('lines'), $from, $to, $request->user());
+            $to->branch_id === $from->branch_id ? $post() : $this->access->withoutScope($post);
 
             return $transfer;
         });

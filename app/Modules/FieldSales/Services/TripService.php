@@ -204,8 +204,10 @@ class TripService
                 throw ValidationException::withMessages(['from_warehouse_id' => 'Issue stock from an active warehouse.']);
             }
 
-            if ($from->branch_id !== $van->branch_id) {
-                throw ValidationException::withMessages(['from_warehouse_id' => 'Issue stock from a warehouse in the van salesman’s own branch.']);
+            // Any warehouse of the business may load the van (the person issuing must be able to see it), so a van salesman
+            // can be loaded at another branch; the trip stays in his own branch.
+            if ($from->store_id !== $van->store_id) {
+                throw ValidationException::withMessages(['from_warehouse_id' => 'Issue stock from a warehouse of this business.']);
             }
 
             if ($vehicleId) {

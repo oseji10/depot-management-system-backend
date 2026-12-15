@@ -175,9 +175,10 @@ class ProformaController extends Controller
     public function destroy(int $id): JsonResponse
     {
         $proforma = Proforma::findOrFail($id);
-        abort_if($proforma->status === 'converted', 422, 'A proforma that became a sale is kept for the record. Cancel it instead.');
+        abort_if($proforma->status === 'converted' || $proforma->converted_sale_id, 422, 'A proforma that became a sale is kept for the record. Cancel it instead.');
 
-        $proforma->delete();
+        // A quote that never became a sale is only paper: it is deleted for good (its lines with it), not hidden.
+        $proforma->forceDelete();
 
         return response()->json(null, 204);
     }

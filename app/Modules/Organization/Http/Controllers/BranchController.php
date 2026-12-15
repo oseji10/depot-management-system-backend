@@ -29,6 +29,20 @@ class BranchController extends Controller
         return response()->json($branches);
     }
 
+    /**
+     * Every branch the signed-in person may put things in (e.g. move a van salesman to), whatever branch is picked in the
+     * switcher: the whole business for head office, their own branches for a login tied to branches.
+     */
+    public function choices(Request $request): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+        $rows = Branch::withoutGlobalScope(\App\Support\Tenancy\BranchScope::class)->where('store_id', $storeId)->where('is_active', true)
+            ->when($this->access->isBranchLocked(), fn ($q) => $q->whereIn('id', $this->access->allowedBranches($request->user())))
+            ->orderByDesc('is_head_office')->orderBy('name')->get(['id', 'name']);
+
+        return response()->json(['data' => $rows]);
+    }
+
     public function show(Branch $branch): JsonResponse
     {
         return response()->json($branch->load('warehouses'));

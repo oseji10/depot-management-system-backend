@@ -109,6 +109,12 @@ class TripController extends Controller
 
         $rep = User::query()->visibleToActor()->findOrFail($data['rep_id']);
         $from = Warehouse::findOrFail($data['from_warehouse_id']);
+        $van = Warehouse::vanOf($rep->id);
+        // Loading a van at another branch is for head office; a login tied to branches loads vans of its own branches.
+        if ($van && $van->branch_id !== $from->branch_id && $this->access->isBranchLocked()
+            && ! in_array($van->branch_id, $this->access->allowedBranches($request->user()), true)) {
+            throw \Illuminate\Validation\ValidationException::withMessages(['from_warehouse_id' => "{$rep->name} belongs to another branch. Ask head office to load the van, or move {$rep->name} to this branch first."]);
+        }
 
         $trip = $this->trips->issue($rep, $from, $data['lines'], $data['note'] ?? null, $request->user(), $data['vehicle_id'] ?? null, $data['pos_terminal_id'] ?? null);
         // Stock just arrived on the van: sales of his turned down for "not enough stock" can go through now.

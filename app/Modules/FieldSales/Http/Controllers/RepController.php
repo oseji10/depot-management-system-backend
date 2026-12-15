@@ -138,10 +138,23 @@ class RepController extends Controller
         }
 
         if (array_key_exists('branch_id', $data)) {
+            // Moving to another branch: any branch of the business (not just the one picked in the switcher), though a
+            // login tied to branches can only move people into branches of its own.
             $van = Warehouse::vanOf($user->id);
-            abort_if($van->branch_id !== (int) $data['branch_id'] && ($this->trips->openTripFor($user) || \App\Modules\Inventory\Models\StockBalance::where('warehouse_id', $van->id)->where('quantity', '>', 0)->exists()), 422, 'This van salesman still has stock out. Check them in before moving them to another branch.');
-            \App\Modules\Organization\Models\Branch::findOrFail($data['branch_id']);
-            $van->update(['branch_id' => $data['branch_id']]);
+            $target = \App\Modules\Organization\Models\Branch::withoutGlobalScope(\App\Support\Tenancy\BranchScope::class)
+                ->where('store_id', $user->store_id)->where('is_active', true)->find($data['branch_id'])
+                ?? throw \Illuminate\Validation\ValidationException::withMessages(['branch_id' => 'Choose an active branch of this business.']);
+            if ($this->access->isBranchLocked()) {
+                abort_unless(in_array($target->id, $this->access->allowedBranches($request->user()), true), 403, 'You can only move people into your own branches.');
+            }
+            if ($van && $van->branch_id !== $target->id) {
+                abort_if($this->trips->openTripFor($user) || \App\Modules\Inventory\Models\StockBalance::where('warehouse_id', $van->id)->where('quantity', '<>', 0)->exists(), 422,
+                    "{$user->name} still has stock out. Check them in before moving them to another branch.");
+                $van->update(['branch_id' => $target->id]);
+                // Their staff record goes with them; their card terminal stays in the old branch.
+                \App\Modules\Hr\Models\Employee::withoutGlobalScopes()->where('user_id', $user->id)->update(['branch_id' => $target->id]);
+                \App\Modules\Sales\Models\PosTerminal::where('assigned_user_id', $user->id)->where('branch_id', '<>', $target->id)->update(['assigned_user_id' => null, 'keep_with_rep' => false]);
+            }
         }
 
         if (array_key_exists('route_ids', $data)) {

@@ -22,4 +22,10 @@ return Application::configure(basePath: dirname(__DIR__))
         // >>> ADD
         $exceptions->shouldRenderJsonWhen(fn ($request, $e) => $request->is('api/*') || $request->expectsJson());
         // <<< ADD
+        // "No query results for model [App\...] 11" means nothing to a person: say it plainly.
+        $exceptions->render(function (\Symfony\Component\HttpKernel\Exception\NotFoundHttpException $e, $request) {
+            if (($request->is('api/*') || $request->expectsJson()) && $e->getPrevious() instanceof \Illuminate\Database\Eloquent\ModelNotFoundException) {
+                return response()->json(['message' => 'This record could not be found. It may have been deleted, or it belongs to another branch: refresh the page or pick its branch.'], 404);
+            }
+        });
     })->create();
