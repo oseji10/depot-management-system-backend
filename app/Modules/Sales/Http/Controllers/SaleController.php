@@ -242,7 +242,7 @@ class SaleController extends Controller
     {
         return $this->visible()->with([
             ...self::WITH, 'lines.product:id,name,sku,size_label', 'lines.unit:id,name',
-            'payments.receiver:id,name', 'payments.terminal:id,name', 'payments.account:id,code,name', 'returns:id,sale_id,number,returned_at,total,applied_to_balance,refunded,exchange_credit,refund_method,settled', 'returns.lines:id,sale_return_id,sale_line_id,quantity',
+            'payments.receiver:id,name', 'payments.terminal:id,name', 'payments.account:id,code,name', 'returns:id,sale_id,number,returned_at,total,applied_to_balance,refunded,exchange_credit,refund_method,settled,credit_status,credit_number', 'returns.lines:id,sale_return_id,sale_line_id,quantity,line_total',
         ])->findOrFail($id);
     }
 
