@@ -53,7 +53,8 @@ class PosCatalogue
     {
         $effective = $this->prices->effective()->keyBy('product_unit_id');
 
-        $stock = StockBalance::where('warehouse_id', $warehouse->id)->where('status', 'saleable')->pluck('quantity', 'product_id');
+        // The warehouse is already one this person may sell from; its stock is its stock, whichever branch a row was written in.
+        $stock = StockBalance::withoutGlobalScope(\App\Support\Tenancy\BranchScope::class)->where('warehouse_id', $warehouse->id)->where('status', 'saleable')->pluck('quantity', 'product_id');
 
         $products = Product::where('is_active', true)
             ->with(['units' => fn ($q) => $q->where('is_active', true)->orderBy('factor'), 'units.unit:id,name,abbreviation'])

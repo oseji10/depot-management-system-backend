@@ -151,6 +151,10 @@ class RepController extends Controller
                 abort_if($this->trips->openTripFor($user) || \App\Modules\Inventory\Models\StockBalance::where('warehouse_id', $van->id)->where('quantity', '<>', 0)->exists(), 422,
                     "{$user->name} still has stock out. Check them in before moving them to another branch.");
                 $van->update(['branch_id' => $target->id]);
+                // The van's stock rows go with it, or the salesman (now in the new branch) would not see what is loaded.
+                foreach (['stock_balances', 'stock_batches', 'reorder_levels'] as $table) {
+                    \Illuminate\Support\Facades\DB::table($table)->where('warehouse_id', $van->id)->update(['branch_id' => $target->id]);
+                }
                 // Their staff record goes with them; their card terminal stays in the old branch.
                 \App\Modules\Hr\Models\Employee::withoutGlobalScopes()->where('user_id', $user->id)->update(['branch_id' => $target->id]);
                 \App\Modules\Sales\Models\PosTerminal::where('assigned_user_id', $user->id)->where('branch_id', '<>', $target->id)->update(['assigned_user_id' => null, 'keep_with_rep' => false]);

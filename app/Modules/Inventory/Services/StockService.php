@@ -82,7 +82,8 @@ class StockService
                 $this->batches->guardDispatch($warehouse, $product, $quantity, $type, (int) $balance->quantity, $meta);
             }
 
-            $balance->update(['quantity' => $new]);
+            // A warehouse moved to another branch (a van salesman's van) keeps its rows in step with it.
+            $balance->update(['quantity' => $new, ...((int) $balance->branch_id !== (int) $warehouse->branch_id ? ['branch_id' => $warehouse->branch_id] : [])]);
 
             $source = $meta['source'] ?? null;
 

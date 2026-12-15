@@ -4,6 +4,7 @@ namespace App\Modules\Sales\Models;
 
 use App\Support\Auditing\Auditable;
 use App\Support\Tenancy\BelongsToStore;
+use App\Support\Tenancy\BranchScoped;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -12,7 +13,8 @@ use Illuminate\Database\Eloquent\SoftDeletes;
 /** A price quotation for a customer. It reserves no stock and records no money until it is turned into a sale. */
 class Proforma extends Model
 {
-    use Auditable, BelongsToStore, SoftDeletes;
+    // A proforma belongs to the branch it was made in: with a branch picked in the switcher only that branch's show.
+    use Auditable, BelongsToStore, BranchScoped, SoftDeletes;
 
     protected $fillable = [
         'store_id', 'branch_id', 'number', 'status', 'customer_id', 'customer_name', 'customer_phone', 'customer_email', 'customer_address',

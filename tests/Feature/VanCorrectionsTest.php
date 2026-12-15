@@ -670,4 +670,55 @@ class VanCorrectionsTest extends TestCase
         $this->assertDatabaseMissing('proforma_lines', ['proforma_id' => $id]);
         $this->postJson("/api/v1/proformas/{$id}/status", ['status' => 'sent'])->assertNotFound()->assertJsonPath('message', 'This record could not be found. It may have been deleted, or it belongs to another branch: refresh the page or pick its branch.');
     }
+
+    public function test_a_van_salesman_moved_to_another_branch_sees_what_is_loaded(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $w2 = Warehouse::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $b2, 'name' => 'Jeje WH', 'code' => 'JWH', 'type' => 'main', 'is_active' => true]);
+        [$rep, $van] = $this->rep();
+        // A first trip in the old branch, checked in: the van keeps its (now empty) stock row, marked with the old branch.
+        $trip = $this->issue($rep, 1)->assertCreated()->json('trip.id');
+        $this->postJson("/api/v1/trips/{$trip}/check-in", ['to_warehouse_id' => $this->w1->id, 'close' => true, 'cash_handed_in' => 0,
+            'returns' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]]])->assertOk();
+        // Rows written before the fix, still with the old branch (the migration repairs those).
+        $this->putJson("/api/v1/reps/{$rep->id}", ['branch_id' => $b2])->assertOk();
+        DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['branch_id' => $this->w1->branch_id]);
+
+        $this->postJson('/api/v1/stock-transfers', ['from_warehouse_id' => $this->w1->id, 'to_warehouse_id' => $w2->id, 'lines' => [['product_id' => $this->coke->id, 'quantity' => 48]]])->assertCreated();
+        $this->postJson('/api/v1/trips/issue', ['rep_id' => $rep->id, 'from_warehouse_id' => $w2->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]]])->assertCreated();
+        $this->assertSame($b2, (int) DB::table('stock_balances')->where('warehouse_id', $van->id)->value('branch_id'));
+
+        Sanctum::actingAs($rep->fresh());
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $products = $this->withHeaders(['X-Branch-Id' => ''])->getJson('/api/v1/field/bootstrap')->assertOk()->json('catalogue.products');
+        $this->assertSame(24, collect($products)->firstWhere('id', $this->coke->id)['stock']);
+    }
+
+    public function test_proformas_belong_to_the_branch_picked(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $make = fn ($branch, $name) => $this->withHeaders(['X-Branch-Id' => (string) $branch])->postJson('/api/v1/proformas', ['customer_name' => $name,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1, 'unit_price' => 620_000]]])->assertCreated()->json('id');
+        $loko = $make($this->w1->branch_id, 'Loko shop');
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $jeje = $make($b2, 'Y2K Store');
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+
+        $ids = array_column($this->withHeaders(['X-Branch-Id' => (string) $b2])->getJson('/api/v1/proformas')->assertOk()->json('data'), 'id');
+        $this->assertSame([$jeje], $ids);
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->assertEqualsCanonicalizing([$loko, $jeje], array_column($this->withHeaders(['X-Branch-Id' => ''])->getJson('/api/v1/proformas')->json('data'), 'id'));
+    }
+
+    public function test_the_repair_migration_puts_rows_in_their_warehouses_branch(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 1)->assertCreated();
+        DB::table('warehouses')->where('id', $van->id)->update(['branch_id' => $b2]); // moved before the fix: rows left behind
+        $this->assertSame(1, DB::table('stock_balances')->where('warehouse_id', $van->id)->where('branch_id', '<>', $b2)->count());
+        (require base_path('database/migrations/2026_12_15_100002_branch_rows_follow_their_warehouse.php'))->up();
+        $this->assertSame(0, DB::table('stock_balances')->where('warehouse_id', $van->id)->where('branch_id', '<>', $b2)->count());
+    }
 }

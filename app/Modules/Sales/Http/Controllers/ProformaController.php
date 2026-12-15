@@ -81,7 +81,7 @@ class ProformaController extends Controller
 
         $proforma = DB::transaction(function () use ($data, $lines, $totals, $numbers, $request, $storeId) {
             $proforma = Proforma::create([
-                ...$data, ...$totals, 'store_id' => $storeId, 'branch_id' => $request->user()->branch_id, 'number' => $numbers->next($storeId, 'PRO'),
+                ...$data, ...$totals, 'store_id' => $storeId, 'branch_id' => $this->access->branchId() ?? $request->user()->branch_id, 'number' => $numbers->next($storeId, 'PRO'),
                 'issued_on' => $data['issued_on'] ?? now()->toDateString(), 'status' => 'draft', 'created_by' => $request->user()->id,
             ]);
 
