@@ -6,6 +6,7 @@ use App\Modules\Catalogue\Models\Product;
 use App\Modules\Sales\Models\Sale;
 use App\Modules\Sales\Models\SaleLine;
 use App\Modules\Sales\Models\SaleReturn;
+use App\Support\Qty;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -74,38 +75,51 @@ class ExplainProfit extends Command
         $costs = DB::table('product_costs')->where('store_id', $storeId)
             ->whereIn('product_id', $lines->pluck('product_id')->unique())->get()->keyBy('product_id');
 
-        $rows = $lines->groupBy('product_id')->map(function ($g, $id) use ($names, $costs) {
+        $units = DB::table('units')->whereIn('id', $lines->pluck('unit_id')->filter()->unique())->pluck('name', 'id');
+
+        // A line at a time, in the variation it was sold in, so cost price and selling price are per crate (or per
+        // whatever was sold) and can be read against each other.
+        $rows = $lines->groupBy(fn ($l) => $l->product_id.'|'.$l->unit_id)->map(function ($g) use ($names, $units, $costs) {
+            $first = $g->first();
+            $sold = (int) $g->sum('quantity');
             $revenue = (int) $g->sum('line_total');
             $cost = (int) $g->sum('cost_total');
-            $base = (int) $g->sum(fn ($l) => $l->quantity * $l->factor);
-            $now = $costs[$id] ?? null;
-            $nowPer = $now && $now->quantity > 0 ? $now->value / $now->quantity : null;
+            $factor = max(1, (int) $first->factor);
+            $now = $costs[$first->product_id] ?? null;
+            $nowPerBase = $now && $now->quantity > 0 ? $now->value / $now->quantity : null;
+            $unit = $units[$first->unit_id] ?? null;
 
             return [
-                'name' => $names[$id] ?? ('Product #'.$id),
-                'units' => (int) $g->sum('quantity'),
-                'base' => $base,
+                'name' => $names[$first->product_id] ?? ('Product #'.$first->product_id),
+                'unit' => Qty::isPiece($unit) ? 'single' : $unit,
+                'sold' => $sold,
+                // Per one of what was sold: what it cost the depot, and what the customer paid.
+                'cost_price' => $sold > 0 ? $cost / $sold : null,
+                'sell_price' => $sold > 0 ? $revenue / $sold : null,
                 'revenue' => $revenue,
                 'cost' => $cost,
                 'profit' => $revenue - $cost,
-                'charged_per' => $base > 0 ? $cost / $base : null,
-                'now_per' => $nowPer,
-                'free' => $g->filter(fn ($l) => (int) $l->cost_total <= 0)->count(),
+                // The same variation at the average the stock is carried at now.
+                'now_price' => $nowPerBase === null ? null : $nowPerBase * $factor,
                 'free_value' => (int) $g->filter(fn ($l) => (int) $l->cost_total <= 0)->sum('line_total'),
+                // Some of these were sold with no cost recorded, so the cost price above is an average of the two.
+                'free_qty' => (int) $g->filter(fn ($l) => (int) $l->cost_total <= 0)->sum('quantity'),
             ];
         })->sortByDesc(fn ($r) => abs($r['profit']))->values();
 
         $this->table(
-            ['Product', 'Sold (as sold)', 'Sales', 'Cost of goods', 'Profit', 'Margin', 'Cost/item charged', 'Cost/item now'],
+            ['Product', 'Sold as', 'Qty', 'Cost price', 'Selling price', 'Sales', 'Cost of goods', 'Profit', 'Margin'],
             $rows->map(fn ($r) => [
                 $r['name'],
-                number_format($r['units']),
+                $r['unit'] ?? '-',
+                number_format($r['sold']),
+                $r['cost_price'] === null ? '-' : ($r['cost_price'] <= 0 ? 'none recorded'
+                    : $this->money((int) round($r['cost_price'])).($r['free_qty'] > 0 ? ' *' : '')),
+                $r['sell_price'] === null ? '-' : $this->money((int) round($r['sell_price'])),
                 $this->money($r['revenue']),
                 $this->money($r['cost']),
                 $this->money($r['profit']),
                 $r['revenue'] ? round($r['profit'] * 100 / $r['revenue'], 1).'%' : '-',
-                $r['charged_per'] === null ? '-' : $this->money((int) round($r['charged_per'])),
-                $r['now_per'] === null ? 'no cost held' : $this->money((int) round($r['now_per'])),
             ])->all(),
         );
 
@@ -126,25 +140,27 @@ class ExplainProfit extends Command
         $noCost = $rows->sum('free_value');
         if ($noCost > 0) {
             $this->line('  No cost recorded: '.$this->money($noCost));
+            $this->line('  * marks a cost price averaged over some sales that had no cost at all, so it reads low.');
             $this->line('  Those sales count their whole price as profit. Receive that stock with its cost price, or');
             $this->line('  correct the receipt, and the profit comes down.');
         }
 
-        $drift = $rows->filter(fn ($r) => $r['charged_per'] !== null && $r['now_per'] !== null && $r['now_per'] > 0
-            && abs($r['charged_per'] - $r['now_per']) > max(1, $r['now_per'] * 0.02));
+        $drift = $rows->filter(fn ($r) => $r['cost_price'] !== null && $r['cost_price'] > 0 && $r['now_price'] !== null && $r['now_price'] > 0
+            && abs($r['cost_price'] - $r['now_price']) > max(1, $r['now_price'] * 0.02));
 
         if ($drift->isNotEmpty()) {
             $this->line('');
-            $this->line('  Costed differently from what the stock is carried at now:');
+            $this->line('  Cost price charged against what the stock is carried at now:');
             foreach ($drift as $r) {
-                $this->line(sprintf('    %s: charged %s an item, carried at %s an item', $r['name'],
-                    $this->money((int) round($r['charged_per'])), $this->money((int) round($r['now_per']))));
+                $this->line(sprintf('    %s (%s): charged %s, carried at %s', $r['name'], $r['unit'] ?? 'each',
+                    $this->money((int) round($r['cost_price'])), $this->money((int) round($r['now_price']))));
             }
             $this->line('  This is normal after a price change or a receipt correction: sales made before it keep the cost they were given.');
         }
 
         $this->line('');
-        $this->line('  Cost is the average the stock was carried at when each sale was made, not today\'s buying price.');
+        $this->line('  Cost price is the average the stock was carried at when each sale was made, not today\'s buying price.');
+        $this->line('  Both prices are per one of what was sold, so a crate sold at cost shows the same figure in both columns.');
 
         return self::SUCCESS;
     }
