@@ -22,12 +22,22 @@ class PayrollController extends Controller
     {
     }
 
+    /**
+     * The runs this person may see. Listing never widens the view to the whole business: a branch picked in the
+     * switcher narrows this list like every other, and a branch login sees only the branches it belongs to.
+     */
     public function index(): JsonResponse
     {
-        $allowed = $this->scope()[1];
+        $user = request()->user();
+        $locked = $this->access->isBranchLocked();
+        $allowed = $locked ? $this->access->allowedBranches($user) : null;
+        $picked = $this->access->branchId();
+        $this->access->requireStoreId();
 
         return response()->json(PayrollRun::query()
             ->when($allowed !== null, fn ($q) => $q->whereIn('branch_id', $allowed))
+            // With one branch picked: its runs, plus any run that covers the whole business.
+            ->when($picked, fn ($q) => $q->where(fn ($w) => $w->where('branch_id', $picked)->orWhereNull('branch_id')))
             ->orderByDesc('period')->orderByDesc('id')->paginate(25));
     }
 

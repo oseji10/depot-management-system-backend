@@ -721,4 +721,62 @@ class VanCorrectionsTest extends TestCase
         (require base_path('database/migrations/2026_12_15_100002_branch_rows_follow_their_warehouse.php'))->up();
         $this->assertSame(0, DB::table('stock_balances')->where('warehouse_id', $van->id)->where('branch_id', '<>', $b2)->count());
     }
+
+    /** A fuel voucher raised while one branch is picked used to be written into another branch, which failed outright. */
+    public function test_a_fuel_voucher_is_issued_in_the_branch_picked(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $station = $this->postJson('/api/v1/fuel-stations', ['name' => 'Total', 'price_per_litre' => 124_300])->assertCreated()->json('id');
+        $this->postJson("/api/v1/fuel-stations/{$station}/top-up", ['amount' => 9_000_000, 'litres' => 43, 'method' => 'cash'])->assertSuccessful();
+
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $id = $this->withHeaders(['X-Branch-Id' => (string) $b2])->postJson('/api/v1/fuel-vouchers', [
+            'fuel_station_id' => $station, 'recipient_type' => 'other', 'recipient_name' => 'Engr Leke Peters', 'recipient_phone' => '08036102124',
+            'litres' => 20, 'note' => 'JERRY CAN',
+        ])->assertCreated()->json('id');
+        $this->assertDatabaseHas('fuel_vouchers', ['id' => $id, 'branch_id' => $b2]);
+
+        // And it is only in that branch's list.
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->assertSame([$id], array_column($this->withHeaders(['X-Branch-Id' => (string) $b2])->getJson('/api/v1/fuel-vouchers')->assertOk()->json('data'), 'id'));
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->assertSame([], array_column($this->withHeaders(['X-Branch-Id' => (string) $this->w1->branch_id])->getJson('/api/v1/fuel-vouchers')->json('data'), 'id'));
+    }
+
+    /** A record aimed at another branch says so in plain words instead of failing as a server error. */
+    public function test_a_write_meant_for_another_branch_is_refused_in_plain_words(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+
+        $this->withHeaders(['X-Branch-Id' => (string) $b2])->get('/api/v1/branches'); // put the picked branch in scope
+        $thrown = null;
+        try {
+            \App\Modules\Sales\Models\Proforma::create(['store_id' => $this->store->id, 'branch_id' => $this->w1->branch_id,
+                'number' => 'PF-X', 'customer_name' => 'Wrong branch', 'status' => 'draft', 'subtotal' => 0, 'total' => 0, 'created_by' => $this->owner->id]);
+        } catch (\App\Support\Tenancy\CrossBranchWrite $e) {
+            $thrown = $e;
+        }
+
+        $this->assertNotNull($thrown, 'a cross-branch write should be refused');
+        $this->assertSame(422, $thrown->render(request())->getStatusCode());
+        $this->assertStringContainsString('another branch', $thrown->render(request())->getData()->message);
+    }
+
+    public function test_card_terminals_are_listed_for_the_branch_picked(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $mk = fn ($branch, $name) => $this->postJson('/api/v1/pos-terminals', ['name' => $name, 'branch_id' => $branch])->assertCreated()->json('id');
+        $loko = $mk($this->w1->branch_id, 'Loko POS');
+        $jeje = $mk($b2, 'Jeje POS');
+        $shared = $this->postJson('/api/v1/pos-terminals', ['name' => 'Spare POS'])->assertCreated()->json('id');
+
+        $ids = fn ($branch) => array_column($this->withHeaders(['X-Branch-Id' => (string) $branch])->getJson('/api/v1/pos-terminals')->assertOk()->json('data'), 'id');
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->assertEqualsCanonicalizing([$loko, $shared], $ids($this->w1->branch_id));
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->assertEqualsCanonicalizing([$jeje, $shared], $ids($b2));
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $this->assertEqualsCanonicalizing([$loko, $jeje, $shared], $ids(''));
+    }
 }

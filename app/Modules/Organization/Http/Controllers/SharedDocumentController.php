@@ -22,7 +22,7 @@ class SharedDocumentController extends Controller
     private const DAYS = 90;
 
     /** Which permission each kind of document needs before it can be shared. */
-    private const NEEDS = ['payslip' => 'payroll.view', 'receipt' => 'sales.view', 'invoice' => 'sales.view'];
+    private const NEEDS = ['payslip' => 'payroll.view', 'receipt' => 'sales.view', 'invoice' => 'sales.view', 'proforma' => 'proformas.view'];
 
     public function store(Request $request, AccessScope $access): JsonResponse
     {

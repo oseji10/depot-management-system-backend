@@ -20,10 +20,7 @@ class RebateCalculator
 {
     public function agreementFor(int $storeId, CarbonImmutable $month): RebateAgreement
     {
-        $agreement = RebateAgreement::withoutGlobalScopes()->where('store_id', $storeId)->where('is_active', true)
-            ->where('effective_from', '<=', $month->toDateString())
-            ->where(fn ($q) => $q->whereNull('effective_to')->orWhere('effective_to', '>=', $month->toDateString()))
-            ->orderByDesc('effective_from')->first();
+        $agreement = RebateAgreement::inUseOn($storeId, $month->toDateString());
 
         abort_if(! $agreement, 422, 'There is no active rebate agreement covering '.$month->format('F Y').'. Set one up under Rebate agreements.');
 

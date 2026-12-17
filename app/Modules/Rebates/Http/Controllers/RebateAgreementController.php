@@ -18,17 +18,56 @@ class RebateAgreementController extends Controller
 
     public function index(Request $request): JsonResponse
     {
-        $this->guardStoreLevel();
+        $storeId = $this->guardStoreLevel();
 
-        return response()->json(RebateAgreement::query()->withCount('clusters')->orderByDesc('effective_from')
-            ->paginate(min((int) $request->query('per_page', 25), 100)));
+        $page = RebateAgreement::query()->withCount('clusters')->orderByDesc('effective_from')
+            ->paginate(min((int) $request->query('per_page', 25), 100));
+
+        $inUse = RebateAgreement::inUseOn($storeId, now()->toDateString());
+        $used = $this->usedBy($page->getCollection()->pluck('id')->all());
+
+        // Which one the system is working to today, and which ones have already paid out (those cannot be deleted).
+        $page->getCollection()->transform(function (RebateAgreement $a) use ($inUse, $used) {
+            $a->setAttribute('in_use', $inUse?->id === $a->id);
+            $a->setAttribute('calculations_count', $used[$a->id] ?? 0);
+
+            return $a;
+        });
+
+        return response()->json($page);
     }
 
     public function show(int $id): JsonResponse
     {
+        $storeId = $this->guardStoreLevel();
+
+        $agreement = RebateAgreement::with('clusters.tiers')->findOrFail($id);
+        $agreement->setAttribute('in_use', RebateAgreement::inUseOn($storeId, now()->toDateString())?->id === $agreement->id);
+        $agreement->setAttribute('calculations_count', $this->usedBy([$agreement->id])[$agreement->id] ?? 0);
+
+        return response()->json($agreement);
+    }
+
+    /** An agreement nothing has been worked out from can be deleted outright; its clusters and tiers go with it. */
+    public function destroy(int $id): JsonResponse
+    {
         $this->guardStoreLevel();
 
-        return response()->json(RebateAgreement::with('clusters.tiers')->findOrFail($id));
+        \App\Support\Deletion::remove(
+            RebateAgreement::findOrFail($id),
+            ['rebate_calculations' => 'rebate_agreement_id'],
+            'This rebate agreement',
+        );
+
+        return response()->json(null, 204);
+    }
+
+    /** @return array<int, int> agreement id => how many calculations have been worked out from it */
+    private function usedBy(array $ids): array
+    {
+        return $ids === [] ? [] : DB::table('rebate_calculations')->whereIn('rebate_agreement_id', $ids)
+            ->selectRaw('rebate_agreement_id, COUNT(*) AS n')->groupBy('rebate_agreement_id')
+            ->pluck('n', 'rebate_agreement_id')->map(fn ($n) => (int) $n)->all();
     }
 
     public function templates(): JsonResponse

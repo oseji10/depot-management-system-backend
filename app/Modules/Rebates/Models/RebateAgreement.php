@@ -25,4 +25,16 @@ class RebateAgreement extends Model
     {
         return $this->hasMany(RebateCluster::class)->orderBy('sort_order');
     }
+
+    /**
+     * The one agreement the system works to for a given date: switched on, started, not yet ended. When two overlap,
+     * the one that started last wins. Both the calculator and the agreements list ask here, so they always agree.
+     */
+    public static function inUseOn(int $storeId, string $date): ?self
+    {
+        return static::withoutGlobalScopes()->where('store_id', $storeId)->where('is_active', true)
+            ->where('effective_from', '<=', $date)
+            ->where(fn ($q) => $q->whereNull('effective_to')->orWhere('effective_to', '>=', $date))
+            ->orderByDesc('effective_from')->orderByDesc('id')->first();
+    }
 }

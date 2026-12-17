@@ -102,6 +102,12 @@ class AuthController extends Controller
             'branches' => $user->branch_id && ! $user->is_super_admin
                 ? \Illuminate\Support\Facades\DB::table('branches')->whereIn('id', app(\App\Support\Tenancy\AccessScope::class)->allowedBranches($user))->orderBy('name')->get(['id', 'name'])
                 : [],
+            // Where someone who sees every branch starts: the head office, or the oldest branch if none is marked as
+            // one. The app opens there instead of on all branches at once, so the figures on screen are one branch's.
+            'main_branch' => $storeId && ! $user->branch_id
+                ? \Illuminate\Support\Facades\DB::table('branches')->where('store_id', $storeId)->where('is_active', true)->whereNull('deleted_at')
+                    ->orderByDesc('is_head_office')->orderBy('id')->first(['id', 'name'])
+                : null,
             'level' => $user->is_super_admin ? 'platform' : ($user->branch_id ? 'branch' : 'store'),
             'van' => ($van = \App\Modules\Organization\Models\Warehouse::vanOf($user->id)) ? ['id' => $van->id, 'name' => $van->name] : null,
             'roles' => $user->getRoleNames()->values(),

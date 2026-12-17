@@ -11,6 +11,7 @@ use App\Modules\Fleet\Models\FuelStationEntry;
 use App\Modules\Fleet\Models\FuelVoucher;
 use App\Modules\Inventory\Services\DocumentNumber;
 use App\Modules\Organization\Models\Warehouse;
+use App\Support\Tenancy\AccessScope;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -23,7 +24,7 @@ use Illuminate\Validation\ValidationException;
  */
 class FuelService
 {
-    public function __construct(private Ledger $ledger, private DocumentNumber $numbers)
+    public function __construct(private Ledger $ledger, private DocumentNumber $numbers, private AccessScope $access)
     {
     }
 
@@ -78,7 +79,10 @@ class FuelService
 
             $van = $driver ? Warehouse::vanOf($driver->id) : null;
             $trip = $van ? Trip::withoutGlobalScopes()->where('van_warehouse_id', $van->id)->where('status', 'open')->first() : null;
-            $branchId = $van?->branch_id ?? $driver?->branch_id ?? $actor->branch_id
+            // The voucher belongs to the branch being worked in. Only when the whole business is in view does it
+            // follow the person it is for, so a voucher raised under one branch is never written into another.
+            $branchId = $this->access->branchId()
+                ?? $van?->branch_id ?? $driver?->branch_id ?? $actor->branch_id
                 ?? Warehouse::withoutGlobalScopes()->where('store_id', $station->store_id)->value('branch_id');
 
             // A registered vehicle wins over free text, and the voucher follows the trip's vehicle when none is named.

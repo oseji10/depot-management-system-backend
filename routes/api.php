@@ -518,6 +518,7 @@ Route::prefix('v1')->group(function () {
         Route::post('rebate-agreements', [RebateAgreementController::class, 'store'])->middleware('can:rebates.configure');
         Route::get('rebate-agreements/{id}', [RebateAgreementController::class, 'show'])->middleware('can:rebates.view');
         Route::put('rebate-agreements/{id}', [RebateAgreementController::class, 'update'])->middleware('can:rebates.configure');
+        Route::delete('rebate-agreements/{id}', [RebateAgreementController::class, 'destroy'])->middleware('can:rebates.configure');
 
         Route::get('rebates/progress', [RebateCalculationController::class, 'progress'])->middleware('can:rebates.view');
         Route::get('rebate-calculations', [RebateCalculationController::class, 'index'])->middleware('can:rebates.view');

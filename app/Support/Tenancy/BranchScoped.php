@@ -5,7 +5,6 @@ namespace App\Support\Tenancy;
 use App\Modules\Organization\Models\Branch;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use LogicException;
 
 /** Add to models with a branch_id that branch-level users must be confined to (sales, stock, shifts...). */
 trait BranchScoped
@@ -27,7 +26,7 @@ trait BranchScoped
             }
 
             if ($access->check() && ! $access->isSuperAdmin() && (int) $model->branch_id !== $branchId) {
-                throw new LogicException('Cross-branch write blocked.');
+                throw new CrossBranchWrite(class_basename($model), (int) $model->branch_id, $branchId);
             }
         });
     }

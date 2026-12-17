@@ -24,7 +24,10 @@ class UserController extends Controller
     {
         $users = User::query()->visibleToActor()
             ->with(AccessScope::hasUserBranches() ? ['branch:id,name', 'branches:id,name', 'store:id,name'] : ['branch:id,name', 'store:id,name'])
-            ->when($request->query('branch_id'), fn ($q, $id) => $q->where(fn ($w) => $w->where('users.branch_id', $id)->when(AccessScope::hasUserBranches(), fn ($x) => $x->orWhereIn('users.id', DB::table('user_branches')->where('branch_id', $id)->select('user_id')))))
+            ->when($request->query('branch_id') ?: $this->access->branchId(), fn ($q, $id) => $q->where(fn ($w) => $w->where('users.branch_id', $id)
+                // Head office (owners, accountants, anyone tied to no branch) works in every branch, so they stay on the list.
+                ->orWhereNull('users.branch_id')
+                ->when(AccessScope::hasUserBranches(), fn ($x) => $x->orWhereIn('users.id', DB::table('user_branches')->where('branch_id', $id)->select('user_id')))))
             ->when($request->query('search'), fn ($q, $s) => $q->where(
                 fn ($w) => $w->where('users.name', 'like', "%{$s}%")->orWhere('users.email', 'like', "%{$s}%")
             ))

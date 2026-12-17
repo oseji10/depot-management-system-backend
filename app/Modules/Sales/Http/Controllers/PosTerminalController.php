@@ -21,7 +21,27 @@ class PosTerminalController extends Controller
 
     public function index(): JsonResponse
     {
-        return response()->json(['data' => PosTerminal::with(self::WITH)->orderBy('name')->get()]);
+        return response()->json(['data' => $this->ofPickedBranch(PosTerminal::with(self::WITH))->orderBy('name')->get()]);
+    }
+
+    /**
+     * Only the machines that belong to the branch being worked in: the ones kept there, the ones kept by nobody in
+     * particular, and any that have taken money for that branch. On "All branches" every machine is listed.
+     *
+     * @param  \Illuminate\Database\Eloquent\Builder<PosTerminal>  $q
+     * @return \Illuminate\Database\Eloquent\Builder<PosTerminal>
+     */
+    private function ofPickedBranch($q)
+    {
+        $branch = $this->access->branchId();
+
+        if ($branch === null) {
+            return $q;
+        }
+
+        return $q->where(fn ($w) => $w->where('pos_terminals.branch_id', $branch)->orWhereNull('pos_terminals.branch_id')
+            ->orWhereIn('pos_terminals.id', SalePayment::query()->whereNotNull('pos_terminal_id')->whereNull('voided_at')
+                ->where('branch_id', $branch)->select('pos_terminal_id')));
     }
 
     /** Machines the signed-in user can take a card payment on (used by tills and the take-payment box). */
@@ -78,7 +98,7 @@ class PosTerminalController extends Controller
         $rows = $this->payments($from, $to)->groupBy('pos_terminal_id')
             ->selectRaw('pos_terminal_id, COUNT(*) AS payments, COALESCE(SUM(amount),0) AS total, MAX(paid_at) AS last_at')->get()->keyBy('pos_terminal_id');
 
-        $terminals = PosTerminal::with('branch:id,name')->orderBy('name')->get()->map(fn (PosTerminal $t) => [
+        $terminals = $this->ofPickedBranch(PosTerminal::with('branch:id,name'))->orderBy('name')->get()->map(fn (PosTerminal $t) => [
             'id' => $t->id, 'name' => $t->name, 'provider' => $t->provider, 'terminal_id' => $t->terminal_id, 'branch' => $t->branch?->name, 'is_active' => $t->is_active,
             'payments' => (int) ($rows[$t->id]->payments ?? 0), 'total' => (int) ($rows[$t->id]->total ?? 0), 'last_at' => $rows[$t->id]->last_at ?? null,
         ]);

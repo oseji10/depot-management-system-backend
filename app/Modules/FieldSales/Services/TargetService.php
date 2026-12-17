@@ -68,8 +68,12 @@ class TargetService
      */
     public function progress(int $storeId, string $period, ?int $userId = null): array
     {
+        // A target belongs to the salesman it is set for, so with a branch picked only that branch's salesmen show.
+        $branch = app(\App\Support\Tenancy\AccessScope::class)->branchId();
+
         $targets = DB::table('sales_targets as t')->leftJoin('products as p', 'p.id', '=', 't.product_id')->leftJoin('units as u', 'u.id', '=', 't.unit_id')->join('users as r', 'r.id', '=', 't.user_id')
             ->where('t.store_id', $storeId)->where('t.period', $period)->when($userId, fn ($q) => $q->where('t.user_id', $userId))
+            ->when($branch, fn ($q) => $q->where('r.branch_id', $branch))
             ->orderBy('r.name')->orderByRaw('p.name is not null')->orderBy('p.name')
             ->get(['t.id', 't.user_id', 'r.name as rep', 't.product_id', 'p.name as product', 'u.name as unit', 't.quantity', 't.factor', 't.target_base', 't.reward_amount', 't.reward_type', 't.reward_percent', 't.reward_base']);
 
