@@ -40,6 +40,96 @@ class RebateCalculationController extends Controller
         return response()->json(RebateCalculation::with([...self::WITH, 'lines' => fn ($q) => $q->orderBy('category_name')])->withCount('sources')->findOrFail($id));
     }
 
+    /**
+     * What the business has earned from rebates over a period: the money, where it stands (approved but not yet paid,
+     * or settled), the months it was earned in, and which product groups earned it.
+     *
+     * A rebate is earned when the claim is approved, and received when it is settled, so the two are reported apart.
+     * Void claims count for nothing. Drafts are shown separately: they are a working-out, not income yet.
+     */
+    public function earnings(Request $request): JsonResponse
+    {
+        $storeId = $this->guardStoreLevel();
+
+        $d = $request->validate([
+            'from' => ['nullable', 'date_format:Y-m-d'],
+            'to' => ['nullable', 'date_format:Y-m-d'],
+        ]);
+        $from = CarbonImmutable::parse($d['from'] ?? CarbonImmutable::now()->startOfYear()->toDateString())->startOfDay();
+        $to = CarbonImmutable::parse($d['to'] ?? CarbonImmutable::now()->toDateString())->endOfDay();
+
+        // A claim belongs to the period it was worked out for, not the day it was raised.
+        $rows = RebateCalculation::query()->with('agreement:id,name')
+            ->whereDate('period_start', '>=', $from->toDateString())
+            ->whereDate('period_start', '<=', $to->toDateString())
+            ->orderBy('period_start')->get();
+
+        $live = $rows->whereNotIn('status', ['void']);
+        $earned = $live->whereIn('status', ['approved', 'settled']);
+        $settled = $live->where('status', 'settled');
+        $awaiting = $live->where('status', 'approved');
+        $draft = $live->where('status', 'draft');
+
+        $eligible = (int) $earned->sum('total_eligible_value');
+        $money = (int) $earned->sum('total_rebate');
+
+        $periods = $live->map(fn (RebateCalculation $c) => [
+            'id' => $c->id,
+            'number' => $c->number,
+            'period' => CarbonImmutable::parse($c->period_start)->format('Y-m'),
+            'period_start' => (string) $c->period_start->toDateString(),
+            'period_end' => (string) $c->period_end->toDateString(),
+            'agreement' => $c->agreement?->name,
+            'cluster' => $c->cluster_name,
+            'cases' => (float) $c->cluster_volume,
+            'eligible' => (int) $c->total_eligible_value,
+            'rebate' => (int) $c->total_rebate,
+            // What the rebate works out to as a share of the goods it was earned on.
+            'rate' => $c->total_eligible_value > 0 ? round($c->total_rebate * 100 / $c->total_eligible_value, 2) : 0.0,
+            'status' => $c->status,
+            'settled_on' => $c->settled_on?->toDateString(),
+            'settlement_method' => $c->settlement_method,
+        ])->values();
+
+        $byCategory = DB::table('rebate_calculation_lines')->where('store_id', $storeId)
+            ->whereIn('rebate_calculation_id', $earned->pluck('id'))
+            ->selectRaw('category_name, SUM(cases) AS cases, SUM(eligible_value) AS eligible, SUM(rebate) AS rebate')
+            ->groupBy('category_name')->orderByDesc('rebate')->get()
+            ->map(fn ($r) => ['name' => $r->category_name, 'cases' => round((float) $r->cases, 2),
+                'eligible' => (int) $r->eligible, 'rebate' => (int) $r->rebate])->values();
+
+        // Every month in the range, so the chart has no gaps.
+        $months = [];
+        for ($m = $from->startOfMonth(); $m <= $to; $m = $m->addMonthNoOverflow()) {
+            $months[$m->format('Y-m')] = ['month' => $m->format('Y-m'), 'rebate' => 0, 'eligible' => 0];
+        }
+        foreach ($earned as $c) {
+            $k = CarbonImmutable::parse($c->period_start)->format('Y-m');
+            if (isset($months[$k])) {
+                $months[$k]['rebate'] += (int) $c->total_rebate;
+                $months[$k]['eligible'] += (int) $c->total_eligible_value;
+            }
+        }
+
+        return response()->json([
+            'from' => $from->toDateString(),
+            'to' => $to->toDateString(),
+            'totals' => [
+                'earned' => $money,
+                'settled' => (int) $settled->sum('total_rebate'),
+                'awaiting_settlement' => (int) $awaiting->sum('total_rebate'),
+                'draft' => (int) $draft->sum('total_rebate'),
+                'eligible' => $eligible,
+                'rate' => $eligible > 0 ? round($money * 100 / $eligible, 2) : 0.0,
+                'claims' => $earned->count(),
+                'cases' => round((float) $earned->sum('cluster_volume'), 2),
+            ],
+            'months' => array_values($months),
+            'periods' => $periods,
+            'by_category' => $byCategory,
+        ]);
+    }
+
     /** The received goods behind a calculation, line by line. */
     public function sources(Request $request, int $id): JsonResponse
     {

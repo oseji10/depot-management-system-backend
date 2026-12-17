@@ -58,8 +58,21 @@ class ExplainProfitTest extends TestCase
             'list_price' => 600_000, 'unit_price' => 600_000, 'line_total' => 600_000, 'cost_total' => 600_000,
             'created_at' => now(), 'updated_at' => now()]);
 
-        $card = $this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())->assertOk()->json('totals.gross_profit');
-        $this->assertSame(620_000, $card, 'the sale with no cost recorded is what shows as profit');
+        $page = $this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())->assertOk()->json();
+        $this->assertSame(620_000, $page['totals']['gross_profit'], 'the sale with no cost recorded is what shows as profit');
+
+        // The breakdown on the page has to multiply out and add up to that same figure.
+        $rows = $page['profit_lines'];
+        $this->assertSame(620_000, array_sum(array_column($rows, 'profit')), 'the rows must add up to the gross profit');
+        foreach ($rows as $r) {
+            $this->assertSame($r['revenue'] - $r['cost'], $r['profit'], $r['name'].': profit must be sales less cost');
+            $this->assertSame($r['cost_price'] * $r['quantity'], $r['cost'], $r['name'].': cost price times quantity must be the cost of goods');
+            $this->assertSame($r['sell_price'] * $r['quantity'], $r['revenue'], $r['name'].': selling price times quantity must be the sales');
+        }
+        $fantaRow = collect($rows)->firstWhere('name', 'RGB Fanta 50cl');
+        $this->assertSame([600_000, 600_000, 0], [$fantaRow['cost_price'], $fantaRow['sell_price'], $fantaRow['profit']],
+            'bought at 6,000 and sold at 6,000 is no profit');
+        $this->assertSame('Crate', $fantaRow['unit']);
 
         $this->assertSame(0, \Illuminate\Support\Facades\Artisan::call('profit:explain', ['--days' => 30, '--store' => $store->id]));
         $out = \Illuminate\Support\Facades\Artisan::output();

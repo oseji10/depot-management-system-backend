@@ -16,9 +16,11 @@ use App\Modules\Sales\Models\Sale;
 use App\Modules\Sales\Models\SaleLine;
 use App\Modules\Sales\Models\SalePayment;
 use App\Modules\Sales\Models\SaleReturn;
+use App\Support\Qty;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * One call that feeds the whole Analytics page: totals, a time series, and breakdowns by channel, payment method, product,
@@ -61,6 +63,7 @@ class AnalyticsController extends Controller
             'by_hour' => $this->hours($cur['sales']),
             'by_branch' => $this->branches($cur['sales'], $cur['expenses']),
             'products' => $this->products($cur['sales']),
+            'profit_lines' => $this->profitLines($cur['lines']),
             'customers' => $this->customers($cur['sales'], $from, $to),
             'expenses_by_category' => $this->expenseCategories($cur['expenses']),
             'basket' => $this->basket($cur['sales']),
@@ -91,7 +94,7 @@ class AnalyticsController extends Controller
         $returns = SaleReturn::query()->whereBetween('returned_at', [$from, $to])
             ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['total', 'cogs_back', 'returned_at']);
 
-        $lines = $sales->isEmpty() ? collect() : SaleLine::query()->whereIn('sale_id', $sales->pluck('id'))->get(['sale_id', 'product_id', 'quantity', 'factor', 'list_price', 'unit_price', 'line_total', 'cost_total']);
+        $lines = $sales->isEmpty() ? collect() : SaleLine::query()->whereIn('sale_id', $sales->pluck('id'))->get(['sale_id', 'product_id', 'unit_id', 'quantity', 'factor', 'list_price', 'unit_price', 'line_total', 'cost_total']);
         $newCustomers = Customer::whereBetween('created_at', [$from, $to])->get(['created_at']);
         $named = $sales->whereNotNull('customer_id');
         $buyerCount = $named->pluck('customer_id')->unique()->count();
@@ -212,6 +215,53 @@ class AnalyticsController extends Controller
             'id' => (int) $id, 'name' => $names[$id] ?? 'Branch', 'amount' => (int) $g->sum('total'), 'count' => $g->count(),
             'expenses' => (int) $expenses->where('branch_id', $id)->sum('amount'),
         ])->sortByDesc('amount')->values()->all();
+    }
+
+    /**
+     * How the gross profit was made, a line at a time: a row for each product in the variation it was sold in, with
+     * what one of them cost, what one of them sold for, and the two multiplied out. The figures are meant to be
+     * checked by eye: quantity x cost price = cost of goods, quantity x selling price = sales, and the difference
+     * is the profit.
+     *
+     * `carried_at` is what one of the same variation is worth in stock right now. When it is far above the cost
+     * price the sale was charged, the profit on that row is not real: the stock was costed too low when it was sold
+     * (goods received without their cost price, or a receipt corrected after the sale).
+     */
+    private function profitLines($lines): array
+    {
+        if ($lines->isEmpty()) {
+            return [];
+        }
+
+        $names = Product::whereIn('id', $lines->pluck('product_id')->unique())->pluck('name', 'id');
+        $units = DB::table('units')->whereIn('id', $lines->pluck('unit_id')->filter()->unique())->pluck('name', 'id');
+        $costs = DB::table('product_costs')->where('store_id', app(\App\Support\Tenancy\AccessScope::class)->requireStoreId())
+            ->whereIn('product_id', $lines->pluck('product_id')->unique())->get()->keyBy('product_id');
+
+        return $lines->groupBy(fn ($l) => $l->product_id.'|'.$l->unit_id)->map(function ($g) use ($names, $units, $costs) {
+            $first = $g->first();
+            $qty = (int) $g->sum('quantity');
+            $revenue = (int) $g->sum('line_total');
+            $cost = (int) $g->sum('cost_total');
+            $now = $costs[$first->product_id] ?? null;
+            $perBase = $now && $now->quantity > 0 ? $now->value / $now->quantity : null;
+            $unit = $units[$first->unit_id] ?? null;
+
+            return [
+                'id' => (int) $first->product_id,
+                'name' => $names[$first->product_id] ?? 'Product',
+                'unit' => Qty::isPiece($unit) ? null : $unit,
+                'quantity' => $qty,
+                'cost_price' => $qty > 0 ? (int) round($cost / $qty) : 0,
+                'sell_price' => $qty > 0 ? (int) round($revenue / $qty) : 0,
+                'cost' => $cost,
+                'revenue' => $revenue,
+                'profit' => $revenue - $cost,
+                'carried_at' => $perBase === null ? null : (int) round($perBase * max(1, (int) $first->factor)),
+                // How many were sold with no cost against them at all: their whole price shows as profit.
+                'free_quantity' => (int) $g->filter(fn ($l) => (int) $l->cost_total <= 0)->sum('quantity'),
+            ];
+        })->sortByDesc('profit')->values()->take(50)->all();
     }
 
     private function products($sales): array
