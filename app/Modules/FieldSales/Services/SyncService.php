@@ -168,8 +168,10 @@ class SyncService
 
         $phone = $d['phone'];
 
-        // The same person may already be on file (someone added them at the depot meanwhile). Use that record.
-        if ($phone && ($same = Customer::withoutGlobalScopes()->where('store_id', $rep->store_id)->where('phone', $phone)->first())) {
+        // The same person may already be on file (someone added them at the depot meanwhile). Matched on the number
+        // written the one way, so a van typing +234... finds the depot's 0803... record.
+        $key = \App\Support\Phone::key($phone);
+        if ($key && ($same = Customer::withoutGlobalScopes()->where('store_id', $rep->store_id)->where('phone_key', $key)->first())) {
             $customers[$ref] = $same->id;
 
             return ['status' => 'duplicate', 'id' => $same->id];

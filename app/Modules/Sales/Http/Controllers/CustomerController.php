@@ -139,7 +139,24 @@ class CustomerController extends Controller
             'business_name' => ['nullable', 'string', 'max:150'],
             'type' => ['sometimes', Rule::in(Customer::TYPES)],
             // Required for every customer. Editing an old customer who has none only forces it when the form sends the field.
-            'phone' => [$customer ? 'sometimes' : 'required', 'string', 'max:30', Rule::unique('customers', 'phone')->where('store_id', $storeId)->ignore($customer?->id)],
+            // One customer per number, however it is written: 08030001111, +2348030001111 and 0803 000 1111 are one
+            // person. The number is still stored exactly as typed.
+            'phone' => [$customer ? 'sometimes' : 'required', 'string', 'max:30',
+                function (string $attribute, mixed $value, \Closure $fail) use ($storeId, $customer) {
+                    $key = \App\Support\Phone::key(is_string($value) ? $value : null);
+
+                    if ($key === null) {
+                        return;
+                    }
+
+                    $taken = Customer::withoutGlobalScopes()->where('store_id', $storeId)->whereNull('deleted_at')
+                        ->where('phone_key', $key)->when($customer, fn ($q) => $q->whereKeyNot($customer->id))
+                        ->first(['id', 'name', 'phone']);
+
+                    if ($taken) {
+                        $fail("This phone number is already on file for {$taken->name} ({$taken->phone}). Each customer needs their own number.");
+                    }
+                }],
             'email' => ['nullable', 'email', 'max:150'],
             'address' => [$customer ? 'sometimes' : 'required', 'string', 'max:255'],
             'group_ids' => ['sometimes', 'array', 'max:50'], 'group_ids.*' => ['integer'],

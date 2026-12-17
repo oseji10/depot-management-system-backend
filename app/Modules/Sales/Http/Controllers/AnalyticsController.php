@@ -238,7 +238,16 @@ class AnalyticsController extends Controller
         $costs = DB::table('product_costs')->where('store_id', app(\App\Support\Tenancy\AccessScope::class)->requireStoreId())
             ->whereIn('product_id', $lines->pluck('product_id')->unique())->get()->keyBy('product_id');
 
-        return $lines->groupBy(fn ($l) => $l->product_id.'|'.$l->unit_id)->map(function ($g) use ($names, $units, $costs) {
+        // What the products page shows as the cost of one: the buying price kept on the product itself. It is not
+        // what a sale is costed at (that is the running average of what the stock actually cost), so the two are
+        // shown side by side when they disagree.
+        $buy = \Illuminate\Support\Facades\Schema::hasColumn('product_units', 'cost_price')
+            ? DB::table('product_units')->whereIn('product_id', $lines->pluck('product_id')->unique())
+                ->whereNotNull('cost_price')->get(['product_id', 'unit_id', 'cost_price'])
+                ->keyBy(fn ($u) => $u->product_id.'|'.$u->unit_id)
+            : collect();
+
+        return $lines->groupBy(fn ($l) => $l->product_id.'|'.$l->unit_id)->map(function ($g) use ($names, $units, $costs, $buy) {
             $first = $g->first();
             $qty = (int) $g->sum('quantity');
             $revenue = (int) $g->sum('line_total');
@@ -247,18 +256,30 @@ class AnalyticsController extends Controller
             $perBase = $now && $now->quantity > 0 ? $now->value / $now->quantity : null;
             $unit = $units[$first->unit_id] ?? null;
 
+            // What the depot pays for one, from the product itself: the same figure the products page shows.
+            $buyPrice = isset($buy[$first->product_id.'|'.$first->unit_id])
+                ? (int) round(((float) $buy[$first->product_id.'|'.$first->unit_id]->cost_price) * 100) : null;
+
+            // Priced at what it costs to buy. Where the product carries no buying price there is nothing better to
+            // go on, so the figure the sale was costed at stands in, and the row says so.
+            $costPrice = $buyPrice ?? ($qty > 0 ? (int) round($cost / $qty) : 0);
+
             return [
                 'id' => (int) $first->product_id,
                 'name' => $names[$first->product_id] ?? 'Product',
                 'unit' => Qty::isPiece($unit) ? null : $unit,
                 'quantity' => $qty,
-                'cost_price' => $qty > 0 ? (int) round($cost / $qty) : 0,
+                'cost_price' => $costPrice,
                 'sell_price' => $qty > 0 ? (int) round($revenue / $qty) : 0,
-                'cost' => $cost,
+                'cost' => $costPrice * $qty,
                 'revenue' => $revenue,
-                'profit' => $revenue - $cost,
+                'profit' => $revenue - $costPrice * $qty,
+                'priced' => $buyPrice !== null,
+                // What the sale was actually costed at in the books, when that is not the buying price.
+                'costed_at' => $qty > 0 ? (int) round($cost / $qty) : 0,
+                'costed_total' => $cost,
                 'carried_at' => $perBase === null ? null : (int) round($perBase * max(1, (int) $first->factor)),
-                // How many were sold with no cost against them at all: their whole price shows as profit.
+                // How many were sold with no cost against them at all.
                 'free_quantity' => (int) $g->filter(fn ($l) => (int) $l->cost_total <= 0)->sum('quantity'),
             ];
         })->sortByDesc('profit')->values()->take(50)->all();

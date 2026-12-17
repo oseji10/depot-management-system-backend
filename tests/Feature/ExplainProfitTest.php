@@ -61,9 +61,8 @@ class ExplainProfitTest extends TestCase
         $page = $this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())->assertOk()->json();
         $this->assertSame(620_000, $page['totals']['gross_profit'], 'the sale with no cost recorded is what shows as profit');
 
-        // The breakdown on the page has to multiply out and add up to that same figure.
+        // Every row multiplies out: quantity x cost price is the cost of goods, quantity x selling price the sales.
         $rows = $page['profit_lines'];
-        $this->assertSame(620_000, array_sum(array_column($rows, 'profit')), 'the rows must add up to the gross profit');
         foreach ($rows as $r) {
             $this->assertSame($r['revenue'] - $r['cost'], $r['profit'], $r['name'].': profit must be sales less cost');
             $this->assertSame($r['cost_price'] * $r['quantity'], $r['cost'], $r['name'].': cost price times quantity must be the cost of goods');
@@ -88,5 +87,50 @@ class ExplainProfitTest extends TestCase
         // Bought at 6,000 and sold at 6,000: both prices the same, and no profit on that row.
         $this->assertMatchesRegularExpression('/RGB Fanta 50cl\s*\|\s*Crate\s*\|\s*1\s*\|\s*N6,000\.00\s*\|\s*N6,000\.00\s*\|[^|]*\|[^|]*\|\s*N0\.00/', $out,
             'a crate bought and sold at 6,000 should show 6,000 in both price columns and no profit');
+    }
+
+    /**
+     * Carolken's case: a juice pack bought and sold at 6,150, where the stock had been costed at a fraction of that.
+     * The table is priced at what the depot buys for, so it reads 6,150 against 6,150 and no profit, and it says
+     * plainly what the books make of the same sales.
+     */
+    public function test_the_breakdown_is_priced_at_what_the_depot_buys_for(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$store, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        Sanctum::actingAs($owner->refresh());
+
+        $unit = DB::table('units')->where('store_id', $store->id)->value('id');
+        $product = DB::table('products')->insertGetId(['store_id' => $store->id, 'sku' => 'COCO', 'name' => '5alive Cocopine 78cl X6',
+            'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
+            'base_unit_id' => $unit, 'created_at' => now(), 'updated_at' => now()]);
+        // 6,150 naira is what the products page shows as the cost of one.
+        DB::table('product_units')->insert(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
+            'factor' => 1, 'is_base' => true, 'is_active' => true, 'cost_price' => 6150, 'created_at' => now(), 'updated_at' => now()]);
+
+        $sale = DB::table('sales')->insertGetId([
+            'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
+            'warehouse_id' => DB::table('warehouses')->where('store_id', $store->id)->value('id'),
+            'number' => 'SAL-COCO', 'status' => 'completed', 'payment_status' => 'paid', 'channel' => 'counter',
+            'sold_at' => now()->subDay(), 'subtotal' => 58_425_000, 'discount_total' => 0, 'total' => 58_425_000, 'deposit_total' => 0,
+            'amount_paid' => 58_425_000, 'balance_due' => 0, 'cogs_total' => 4_243_840, 'created_by' => $owner->id,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // 95 sold at 6,150 each; the books costed the lot at 446.72 each.
+        DB::table('sale_lines')->insert(['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product, 'unit_id' => $unit,
+            'factor' => 1, 'quantity' => 95, 'list_price' => 615_000, 'unit_price' => 615_000,
+            'line_total' => 58_425_000, 'cost_total' => 4_243_840, 'created_at' => now(), 'updated_at' => now()]);
+
+        $row = collect($this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())
+            ->assertOk()->json('profit_lines'))->firstWhere('id', $product);
+
+        $this->assertSame(95, $row['quantity']);
+        $this->assertSame(615_000, $row['cost_price'], 'the cost price must be what the products page shows');
+        $this->assertSame(615_000, $row['sell_price']);
+        $this->assertSame(0, $row['profit'], 'bought at 6,150 and sold at 6,150 is no profit');
+        $this->assertTrue($row['priced']);
+        // The figure the books used is still reported, so the gap is not hidden.
+        $this->assertSame(44_672, $row['costed_at']);
+        $this->assertSame(4_243_840, $row['costed_total']);
     }
 }

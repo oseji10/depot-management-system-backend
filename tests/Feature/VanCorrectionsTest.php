@@ -763,6 +763,32 @@ class VanCorrectionsTest extends TestCase
         $this->assertStringContainsString('another branch', $thrown->render(request())->getData()->message);
     }
 
+    /** A transfer is read in crates and packs, not in the pieces it is stored as, and both ends are named. */
+    public function test_a_transfer_is_read_in_crates_and_names_both_warehouses(): void
+    {
+        $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        $far = Warehouse::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $b2, 'name' => 'Jeje Store', 'code' => 'JJW', 'is_active' => true]);
+
+        $id = $this->postJson('/api/v1/stock-transfers', [
+            'from_warehouse_id' => $this->w1->id, 'to_warehouse_id' => $far->id,
+            'lines' => [['product_id' => $this->coke->id, 'quantity' => 72]], // 6 crates of 12
+        ])->assertCreated()->json('id');
+
+        // Read while the receiving branch is picked: the sending warehouse is in another branch and must still be named.
+        $this->app->forgetInstance(\App\Support\Tenancy\AccessScope::class);
+        $out = $this->withHeaders(['X-Branch-Id' => (string) $b2])->getJson("/api/v1/stock-transfers/{$id}")->assertOk()->json();
+
+        $this->assertSame($this->w1->name, $out['from_warehouse']['name'] ?? null, 'the sending warehouse must not read "undefined"');
+        $this->assertSame('Jeje Store', $out['to_warehouse']['name'] ?? null);
+
+        // The line is stored in bottles but carries the variations, so the screen can write "6 Crates".
+        $line = $out['lines'][0];
+        $this->assertSame(72, $line['quantity']);
+        $this->assertSame(12, $line['packs'][0]['factor'] ?? null);
+        $this->assertSame('Crate', $line['packs'][0]['name'] ?? null);
+        $this->assertSame('Bottle', $line['base_unit'] ?? null);
+    }
+
     public function test_card_terminals_are_listed_for_the_branch_picked(): void
     {
         $b2 = DB::table('branches')->insertGetId(['store_id' => $this->store->id, 'name' => 'Jeje', 'code' => 'JJ', 'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);

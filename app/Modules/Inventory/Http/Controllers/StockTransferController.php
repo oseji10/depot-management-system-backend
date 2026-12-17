@@ -9,7 +9,9 @@ use App\Modules\Inventory\Services\DocumentNumber;
 use App\Modules\Inventory\Services\StockService;
 use App\Modules\Inventory\Support\StockStatus;
 use App\Modules\Organization\Models\Warehouse;
+use App\Support\Packaging;
 use App\Support\Tenancy\AccessScope;
+use App\Support\Tenancy\BranchScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -19,7 +21,19 @@ use Illuminate\Validation\ValidationException;
 /** A transfer posts immediately: stock leaves one warehouse and arrives in the other in a single transaction. */
 class StockTransferController extends Controller
 {
-    private const WITH = ['fromWarehouse:id,name', 'toWarehouse:id,name', 'creator:id,name'];
+    use Packaging;
+
+    /**
+     * Both warehouses are named whatever branch is picked. A transfer crosses branches by its nature, so the branch
+     * filter must not hide the end it came from: it would read "undefined -> JEJE".
+     */
+    /** @return array<string, \Closure|string> */
+    private static function withEnds(): array
+    {
+        $open = fn ($q) => $q->withoutGlobalScope(BranchScope::class)->select('id', 'name');
+
+        return ['fromWarehouse' => $open, 'toWarehouse' => $open, 'creator:id,name'];
+    }
 
     public function __construct(private AccessScope $access, private StockService $stock, private InventoryPosting $posting)
     {
@@ -28,7 +42,7 @@ class StockTransferController extends Controller
     public function index(Request $request): JsonResponse
     {
         $rows = StockTransfer::query()
-            ->with(self::WITH)->withCount('lines')
+            ->with(self::withEnds())->withCount('lines')
             ->when($this->access->branchId(), fn ($q, $b) => $q->where(
                 fn ($w) => $w->where('from_branch_id', $b)->orWhere('to_branch_id', $b)
             ))
@@ -55,7 +69,18 @@ class StockTransferController extends Controller
 
     public function show(int $id): JsonResponse
     {
-        return response()->json($this->visible()->with([...self::WITH, 'lines.product:id,name,sku'])->findOrFail($id));
+        $transfer = $this->visible()->with([...self::withEnds(), 'lines.product:id,name,sku'])->findOrFail($id);
+
+        // Lines are stored in pieces. Send the variations with them so the screen can write "30 Crates", not "720".
+        $ids = $transfer->lines->pluck('product_id')->unique()->all();
+        $packs = $this->packsOf($ids);
+        $bases = $this->baseUnitsOf($ids);
+        $transfer->lines->each(function ($l) use ($packs, $bases) {
+            $l->setAttribute('base_unit', $bases[$l->product_id] ?? null);
+            $l->setAttribute('packs', $packs[$l->product_id] ?? []);
+        });
+
+        return response()->json($transfer);
     }
 
     public function store(Request $request, DocumentNumber $numbers): JsonResponse
@@ -108,7 +133,7 @@ class StockTransferController extends Controller
             return $transfer;
         });
 
-        return response()->json($transfer->load(self::WITH), 201);
+        return response()->json($transfer->load(self::withEnds()), 201);
     }
 
     private function visible()

@@ -14,7 +14,7 @@ class Customer extends Model
     use Auditable, BelongsToStore, SoftDeletesFreeingKeys;
 
     /** Unique values released when the record is deleted, with their column lengths. */
-    protected array $freedOnDelete = ['phone' => 30];
+    protected array $freedOnDelete = ['phone' => 30, 'phone_key' => 30];
 
     public const TYPES = ['retail', 'wholesale'];
     public const EMPTIES_MODES = ['deposit', 'balance', 'none'];
@@ -32,6 +32,13 @@ class Customer extends Model
     {
         // `name` is the display name everything else (receipts, searches, reports) reads. It is built from the parts:
         // the business name when there is one, otherwise "First Last". Older callers that only send `name` get it split.
+        // The number written the one way, so the same person cannot be added twice under two spellings of it.
+        static::saving(function (Customer $c) {
+            if ($c->isDirty('phone')) {
+                $c->phone_key = \App\Support\Phone::key($c->phone);
+            }
+        });
+
         static::saving(function (Customer $c) {
             $parts = ['first_name', 'last_name', 'business_name'];
             $hasParts = collect($parts)->contains(fn ($f) => filled($c->{$f}));
