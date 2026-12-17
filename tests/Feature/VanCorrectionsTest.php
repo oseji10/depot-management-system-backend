@@ -763,6 +763,24 @@ class VanCorrectionsTest extends TestCase
         $this->assertStringContainsString('another branch', $thrown->render(request())->getData()->message);
     }
 
+    /** "Last went out" must read the same clock as the outing listed under it, not an hour behind. */
+    public function test_the_last_outing_time_matches_the_outing_in_the_list(): void
+    {
+        [$rep] = $this->rep('owolabi@a.test');
+        $this->issue($rep)->assertSuccessful();
+
+        $out = $this->getJson("/api/v1/trips?rep_id={$rep->id}")->assertOk()->json();
+        $listed = $out['data'][0]['opened_at'];
+        $summary = $out['summary']['last_at'];
+
+        $this->assertNotNull($summary);
+        $this->assertSame(\Carbon\CarbonImmutable::parse($listed)->getTimestamp(), \Carbon\CarbonImmutable::parse($summary)->getTimestamp(),
+            'the summary and the list must be the same moment');
+        // Both carry their time zone, so a browser cannot read one as local and the other as UTC.
+        $this->assertMatchesRegularExpression('/(Z|[+-]\d{2}:?\d{2})$/', $summary, 'the summary date must carry its time zone');
+        $this->assertSame(\Carbon\CarbonImmutable::parse($out['summary']['first_at'])->getTimestamp(), \Carbon\CarbonImmutable::parse($summary)->getTimestamp());
+    }
+
     /** A transfer is read in crates and packs, not in the pieces it is stored as, and both ends are named. */
     public function test_a_transfer_is_read_in_crates_and_names_both_warehouses(): void
     {

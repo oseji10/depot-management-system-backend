@@ -52,8 +52,10 @@ class TripController extends Controller
                 'open' => Trip::query()->where('rep_id', $rep)->where('status', 'open')->count(),
                 'sales_total' => (int) ($all->total ?? 0),
                 'orders' => (int) ($all->orders ?? 0),
-                'first_at' => Trip::query()->where('rep_id', $rep)->min('opened_at'),
-                'last_at' => Trip::query()->where('rep_id', $rep)->max('opened_at'),
+                // Sent as a full timestamp, like every other date on this page. A bare "2026-12-17 13:10:00" has no
+                // time zone on it, so the browser reads it as local and shows an outing an hour before it happened.
+                'first_at' => \App\Support\Clock::stamp(Trip::query()->where('rep_id', $rep)->min('opened_at')),
+                'last_at' => \App\Support\Clock::stamp(Trip::query()->where('rep_id', $rep)->max('opened_at')),
             ];
         }
 

@@ -92,7 +92,7 @@ class AnalyticsController extends Controller
             ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['branch_id', 'category_id', 'expense_date', 'amount']);
 
         $returns = SaleReturn::query()->whereBetween('returned_at', [$from, $to])
-            ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['total', 'cogs_back', 'returned_at']);
+            ->when($branch, fn ($q) => $q->where('branch_id', $branch))->get(['id', 'total', 'cogs_back', 'returned_at']);
 
         $lines = $sales->isEmpty() ? collect() : SaleLine::query()->whereIn('sale_id', $sales->pluck('id'))->get(['sale_id', 'product_id', 'unit_id', 'quantity', 'factor', 'list_price', 'unit_price', 'line_total', 'cost_total']);
         $newCustomers = Customer::whereBetween('created_at', [$from, $to])->get(['created_at']);
@@ -100,15 +100,27 @@ class AnalyticsController extends Controller
         $buyerCount = $named->pluck('customer_id')->unique()->count();
 
         $revenue = (int) $sales->sum('total');
-        $cogs = (int) $sales->sum('cogs_total');
         $count = $sales->count();
-        // Goods brought back in the period take their price off sales and their cost off cost of goods, as in the books.
+
+        // Goods are priced at what the depot buys them for, so every figure on this page agrees with the products
+        // page and with the breakdown lower down.
+        $buy = $this->buyPrices($lines);
+        $costBySale = $lines->groupBy('sale_id')->map(fn ($g) => (int) $g->sum(fn ($l) => $this->atBuyPrice($l, $buy)));
+        $cogs = (int) $costBySale->sum();
+
+        // Goods brought back in the period take their price off sales and their cost off cost of goods.
         $returned = (int) $returns->sum('total');
-        $costBack = (int) $returns->sum('cogs_back');
+        $returnLines = $returns->isEmpty() ? collect()
+            : DB::table('sale_return_lines')->whereIn('sale_return_id', $returns->pluck('id'))
+                ->get(['sale_return_id', 'product_id', 'unit_id', 'quantity', 'cost_total']);
+        $backBuy = $this->buyPrices($returnLines);
+        $backBySale = $returnLines->groupBy('sale_return_id')->map(fn ($g) => (int) $g->sum(fn ($l) => $this->atBuyPrice($l, $backBuy)));
+        $costBack = $returnLines->isEmpty() ? (int) $returns->sum('cogs_back') : (int) $backBySale->sum();
         $gross = ($revenue - $returned) - ($cogs - $costBack);
 
         return [
             'sales' => $sales, 'payments' => $payments, 'expenses' => $expenses, 'returns' => $returns, 'lines' => $lines, 'new_customers' => $newCustomers,
+            'cost_by_sale' => $costBySale, 'cost_back_by_return' => $backBySale,
             'totals' => [
                 'sales' => $revenue,
                 'orders' => $count,
@@ -146,7 +158,8 @@ class AnalyticsController extends Controller
         foreach ($p['sales'] as $s) {
             $k = $this->bucket($s->sold_at, $granularity);
             if (isset($keys[$k])) {
-                $keys[$k]['sales'] += $s->total; $keys[$k]['orders']++; $keys[$k]['discount'] += $s->discount_total; $keys[$k]['gross_profit'] += $s->total - $s->cogs_total;
+                $keys[$k]['sales'] += $s->total; $keys[$k]['orders']++; $keys[$k]['discount'] += $s->discount_total;
+                $keys[$k]['gross_profit'] += $s->total - ($p['cost_by_sale'][$s->id] ?? $s->cogs_total);
             }
         }
         $saleBucket = [];
@@ -173,7 +186,7 @@ class AnalyticsController extends Controller
         }
         foreach ($p['returns'] as $r) {
             $k = $this->bucket($r->returned_at, $granularity);
-            if (isset($keys[$k])) { $keys[$k]['returns'] += $r->total; $keys[$k]['gross_profit'] -= $r->total - (int) $r->cogs_back; }
+            if (isset($keys[$k])) { $keys[$k]['returns'] += $r->total; $keys[$k]['gross_profit'] -= $r->total - (int) ($p['cost_back_by_return'][$r->id] ?? $r->cogs_back); }
         }
 
         foreach ($keys as &$row) {
@@ -227,6 +240,36 @@ class AnalyticsController extends Controller
      * price the sale was charged, the profit on that row is not real: the stock was costed too low when it was sold
      * (goods received without their cost price, or a receipt corrected after the sale).
      */
+    /**
+     * What the depot pays for one of each product, by variation, in kobo. This is the figure the products page
+     * shows, and what every profit figure here is worked out from.
+     *
+     * Goods are costed in the books at a running average of what the stock actually cost, which is only as good as
+     * the deliveries behind it. Pricing the goods at what they are bought for gives the trading margin the depot
+     * can check against its own price list. The books are unchanged: the accounting profit and loss is in Reports.
+     *
+     * @param  \Illuminate\Support\Collection<int, mixed>  $rows  anything with product_id and unit_id
+     * @return \Illuminate\Support\Collection<string, int>
+     */
+    private function buyPrices($rows)
+    {
+        if ($rows->isEmpty() || ! \Illuminate\Support\Facades\Schema::hasColumn('product_units', 'cost_price')) {
+            return collect();
+        }
+
+        return DB::table('product_units')->whereIn('product_id', $rows->pluck('product_id')->unique())
+            ->whereNotNull('cost_price')->get(['product_id', 'unit_id', 'cost_price'])
+            ->mapWithKeys(fn ($u) => [$u->product_id.'|'.$u->unit_id => (int) round(((float) $u->cost_price) * 100)]);
+    }
+
+    /** What a line's goods cost at the buying price, falling back to what the sale was costed at. */
+    private function atBuyPrice($line, $buy): int
+    {
+        $key = $line->product_id.'|'.$line->unit_id;
+
+        return isset($buy[$key]) ? $buy[$key] * (int) $line->quantity : (int) $line->cost_total;
+    }
+
     private function profitLines($lines): array
     {
         if ($lines->isEmpty()) {

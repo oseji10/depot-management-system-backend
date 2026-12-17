@@ -964,7 +964,7 @@ class ProductController extends Controller
 
         $moves = \App\Modules\Inventory\Models\StockMovement::query()->where('product_id', $product->id)->where('occurred_at', '>=', $from)
             ->selectRaw('movement_type, SUM(quantity) AS qty')->groupBy('movement_type')->pluck('qty', 'movement_type');
-        $lastReceived = \App\Modules\Inventory\Models\StockMovement::query()->where('product_id', $product->id)->where('movement_type', 'receipt')->max('occurred_at');
+        $lastReceived = \App\Support\Clock::stamp(\App\Modules\Inventory\Models\StockMovement::query()->where('product_id', $product->id)->where('movement_type', 'receipt')->max('occurred_at'));
 
         $units = (int) $period->units;
         $onHand = (int) $stock->sum('saleable');
