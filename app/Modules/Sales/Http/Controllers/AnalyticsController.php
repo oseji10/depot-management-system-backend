@@ -281,36 +281,50 @@ class AnalyticsController extends Controller
         $costs = DB::table('product_costs')->where('store_id', app(\App\Support\Tenancy\AccessScope::class)->requireStoreId())
             ->whereIn('product_id', $lines->pluck('product_id')->unique())->get()->keyBy('product_id');
 
-        // What the products page shows as the cost of one: the buying price kept on the product itself. It is not
-        // what a sale is costed at (that is the running average of what the stock actually cost), so the two are
-        // shown side by side when they disagree.
-        $buy = \Illuminate\Support\Facades\Schema::hasColumn('product_units', 'cost_price')
-            ? DB::table('product_units')->whereIn('product_id', $lines->pluck('product_id')->unique())
-                ->whereNotNull('cost_price')->get(['product_id', 'unit_id', 'cost_price'])
-                ->keyBy(fn ($u) => $u->product_id.'|'.$u->unit_id)
+        // Both prices come from where the products page gets them, so the two pages can never disagree: the cost of
+        // one is product_units.cost_price, and what one sells for is its price in the standard price list. Neither
+        // is what a sale was costed or charged at — those are shown separately when they differ.
+        $hasCost = \Illuminate\Support\Facades\Schema::hasColumn('product_units', 'cost_price');
+        $productIds = $lines->pluck('product_id')->unique();
+        $pu = DB::table('product_units')->whereIn('product_id', $productIds)
+            ->get(array_merge(['id', 'product_id', 'unit_id'], $hasCost ? ['cost_price'] : []));
+
+        $default = DB::table('price_lists')->where('is_default', true)->value('id');
+        $listed = $default
+            ? DB::table('product_prices')->where('price_list_id', $default)
+                ->whereIn('product_unit_id', $pu->pluck('id'))->pluck('price', 'product_unit_id')
             : collect();
+
+        // Keyed the way the rows are grouped: one product sold one way.
+        $buy = $pu->keyBy(fn ($u) => $u->product_id.'|'.$u->unit_id)
+            ->map(fn ($u) => (object) [
+                'cost_price' => $hasCost ? $u->cost_price : null,
+                'price' => $listed[$u->id] ?? null,
+            ]);
 
         return $lines->groupBy(fn ($l) => $l->product_id.'|'.$l->unit_id)->map(function ($g) use ($names, $units, $costs, $buy) {
             $first = $g->first();
             $qty = (int) $g->sum('quantity');
             $revenue = (int) $g->sum('line_total');
             $cost = (int) $g->sum('cost_total');
-            // What the price list says one sells for — the same figure as on the products page. The money actually
-            // taken can be less, because a discount was given at the counter; that difference is its own column
-            // rather than being folded into the price, which made a product sold at list look sold below it.
-            $listed = (int) $g->sum(fn ($l) => (int) $l->list_price * (int) $l->quantity);
-            $given = max(0, $listed - $revenue);
+            $prices = $buy[$first->product_id.'|'.$first->unit_id] ?? null;
             $now = $costs[$first->product_id] ?? null;
             $perBase = $now && $now->quantity > 0 ? $now->value / $now->quantity : null;
             $unit = $units[$first->unit_id] ?? null;
 
-            // What the depot pays for one, from the product itself: the same figure the products page shows.
-            $buyPrice = isset($buy[$first->product_id.'|'.$first->unit_id])
-                ? (int) round(((float) $buy[$first->product_id.'|'.$first->unit_id]->cost_price) * 100) : null;
+            // What the depot pays for one, and what it asks for one: the two figures on the products page.
+            $buyPrice = $prices && $prices->cost_price !== null ? (int) round(((float) $prices->cost_price) * 100) : null;
+            $askPrice = $prices && $prices->price !== null ? (int) round(((float) $prices->price) * 100) : null;
 
-            // Priced at what it costs to buy. Where the product carries no buying price there is nothing better to
-            // go on, so the figure the sale was costed at stands in, and the row says so.
+            // Where the product carries no price of its own there is nothing better to go on, so what the sale was
+            // costed and charged at stands in, and the row says so.
             $costPrice = $buyPrice ?? ($qty > 0 ? (int) round($cost / $qty) : 0);
+            $sellPrice = $askPrice ?? ($qty > 0 ? (int) round($revenue / $qty) : 0);
+
+            // Asking price times quantity is what the goods would have fetched; anything less was given away at
+            // the counter. Shown on its own rather than folded into the price, which made a product sold at the
+            // list price look as though it had been sold below it.
+            $given = max(0, $sellPrice * $qty - $revenue);
 
             return [
                 'id' => (int) $first->product_id,
@@ -318,13 +332,13 @@ class AnalyticsController extends Controller
                 'unit' => Qty::isPiece($unit) ? null : $unit,
                 'quantity' => $qty,
                 'cost_price' => $costPrice,
-                'sell_price' => $qty > 0 ? (int) round($listed / $qty) : 0,
+                'sell_price' => $sellPrice,
                 'cost' => $costPrice * $qty,
                 'revenue' => $revenue,
                 // Discounts given come off the profit, so the total still matches the money actually taken.
                 'discount' => $given,
                 'profit' => $revenue - $costPrice * $qty,
-                'priced' => $buyPrice !== null,
+                'priced' => $buyPrice !== null && $askPrice !== null,
                 // What the sale was actually costed at in the books, when that is not the buying price.
                 'costed_at' => $qty > 0 ? (int) round($cost / $qty) : 0,
                 'costed_total' => $cost,

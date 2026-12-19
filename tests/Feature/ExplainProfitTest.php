@@ -105,8 +105,12 @@ class ExplainProfitTest extends TestCase
             'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
             'base_unit_id' => $unit, 'created_at' => now(), 'updated_at' => now()]);
         // 6,150 naira is what the products page shows as the cost of one.
-        DB::table('product_units')->insert(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
+        $pu = DB::table('product_units')->insertGetId(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
             'factor' => 1, 'is_base' => true, 'is_active' => true, 'cost_price' => 6150, 'created_at' => now(), 'updated_at' => now()]);
+        // And 6,150 is what the standard price list asks for one, so the products page prints 6,150 against 6,150.
+        DB::table('product_prices')->insert(['store_id' => $store->id, 'product_unit_id' => $pu, 'price' => 6150,
+            'price_list_id' => DB::table('price_lists')->where('store_id', $store->id)->where('is_default', true)->value('id'),
+            'created_at' => now(), 'updated_at' => now()]);
 
         $sale = DB::table('sales')->insertGetId([
             'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
@@ -151,8 +155,11 @@ class ExplainProfitTest extends TestCase
         $product = DB::table('products')->insertGetId(['store_id' => $store->id, 'sku' => 'PETCOKE50', 'name' => 'Pet Coke 50cl',
             'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
             'base_unit_id' => $unit, 'created_at' => now(), 'updated_at' => now()]);
-        DB::table('product_units')->insert(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
+        $pu = DB::table('product_units')->insertGetId(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
             'factor' => 1, 'is_base' => true, 'is_active' => true, 'cost_price' => 4950, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('product_prices')->insert(['store_id' => $store->id, 'product_unit_id' => $pu, 'price' => 4950,
+            'price_list_id' => DB::table('price_lists')->where('store_id', $store->id)->where('is_default', true)->value('id'),
+            'created_at' => now(), 'updated_at' => now()]);
 
         $sale = DB::table('sales')->insertGetId([
             'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
@@ -185,5 +192,67 @@ class ExplainProfitTest extends TestCase
         // And the profit still reflects the money actually taken, so nothing is flattered.
         $this->assertSame($row['revenue'] - $row['cost'], $row['profit']);
         $this->assertTrue($row['profit'] < 0, 'giving a discount on a product sold at cost is a loss, and it shows');
+    }
+
+    /**
+     * The two price columns must be the very same figures the products page prints, whatever else happened.
+     *
+     * This sells the product through a second price list at a different price, which is what pulled the selling
+     * price away from the products page: the sale remembers what it charged, and that is not the standard list.
+     * Rather than trusting either page's arithmetic, the test reads the products page itself and compares.
+     */
+    public function test_both_prices_are_the_same_figures_the_products_page_shows(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$store, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        Sanctum::actingAs($owner->refresh());
+
+        $unit = DB::table('units')->where('store_id', $store->id)->value('id');
+        $product = DB::table('products')->insertGetId(['store_id' => $store->id, 'sku' => 'PETCOKE50', 'name' => 'Pet Coke 50cl',
+            'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
+            'base_unit_id' => $unit, 'created_at' => now(), 'updated_at' => now()]);
+        $pu = DB::table('product_units')->insertGetId(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
+            'factor' => 1, 'is_base' => true, 'is_active' => true, 'cost_price' => 4800, 'created_at' => now(), 'updated_at' => now()]);
+
+        // 4,950 on the standard list — this is the figure the products page prints.
+        $standard = DB::table('price_lists')->where('store_id', $store->id)->where('is_default', true)->value('id');
+        DB::table('product_prices')->insert(['store_id' => $store->id, 'price_list_id' => $standard, 'product_unit_id' => $pu,
+            'price' => 4950, 'created_at' => now(), 'updated_at' => now()]);
+
+        // A wholesale list at 4,700, and the sale went out on that list.
+        $wholesale = DB::table('price_lists')->insertGetId(['store_id' => $store->id, 'name' => 'Wholesale', 'is_default' => false,
+            'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('product_prices')->insert(['store_id' => $store->id, 'price_list_id' => $wholesale, 'product_unit_id' => $pu,
+            'price' => 4700, 'created_at' => now(), 'updated_at' => now()]);
+
+        $sale = DB::table('sales')->insertGetId([
+            'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
+            'warehouse_id' => DB::table('warehouses')->where('store_id', $store->id)->value('id'),
+            'number' => 'SAL-PC50B', 'status' => 'completed', 'payment_status' => 'paid', 'channel' => 'counter',
+            'sold_at' => now()->subDay(), 'subtotal' => 47_000_000, 'discount_total' => 0, 'total' => 47_000_000,
+            'deposit_total' => 0, 'amount_paid' => 47_000_000, 'balance_due' => 0, 'cogs_total' => 44_000_000,
+            'created_by' => $owner->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        DB::table('sale_lines')->insert(['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product, 'unit_id' => $unit,
+            'factor' => 1, 'quantity' => 100, 'list_price' => 470_000, 'unit_price' => 470_000,
+            'line_total' => 47_000_000, 'cost_total' => 44_000_000, 'created_at' => now(), 'updated_at' => now()]);
+
+        // What the products page itself prints for this product.
+        $onProducts = collect($this->getJson('/api/v1/products?per_page=100')->assertOk()->json('data'))->firstWhere('id', $product);
+        $pageUnit = collect($onProducts['units'])->firstWhere('id', $pu);
+        $this->assertSame(4950.0, (float) $pageUnit['price'], 'the products page prints the standard list price');
+        $this->assertSame(4800.0, (float) $pageUnit['cost_price'], 'and the cost price kept on the product');
+
+        $row = collect($this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())
+            ->assertOk()->json('profit_lines'))->firstWhere('id', $product);
+
+        // The analytics page must print those same two figures, in kobo.
+        $this->assertSame((int) round((float) $pageUnit['cost_price'] * 100), $row['cost_price'], 'cost price must match the products page');
+        $this->assertSame((int) round((float) $pageUnit['price'] * 100), $row['sell_price'], 'selling price must match the products page');
+        // Selling 100 at 4,700 off a 4,950 list is 25,000 given away, and it shows as that.
+        $this->assertSame(2_500_000, $row['discount']);
+        $this->assertSame($row['revenue'] - $row['cost'], $row['profit']);
+        $this->assertSame(($row['sell_price'] - $row['cost_price']) * $row['quantity'] - $row['discount'], $row['profit'],
+            'the row reads across: difference times quantity, less what was given away');
     }
 }
