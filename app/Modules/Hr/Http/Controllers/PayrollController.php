@@ -35,7 +35,9 @@ class PayrollController extends Controller
         $this->access->requireStoreId();
 
         return response()->json(PayrollRun::query()
-            ->when($allowed !== null, fn ($q) => $q->whereIn('branch_id', $allowed))
+            // A run covering the whole business pays this branch's staff too, so a branch login sees it as well as
+            // its own. SQL's IN never matches a blank, which is why those runs used to disappear from the list.
+            ->when($allowed !== null, fn ($q) => $q->where(fn ($w) => $w->whereIn('branch_id', $allowed)->orWhereNull('branch_id')))
             // With one branch picked: its runs, plus any run that covers the whole business.
             ->when($picked, fn ($q) => $q->where(fn ($w) => $w->where('branch_id', $picked)->orWhereNull('branch_id')))
             ->orderByDesc('period')->orderByDesc('id')->paginate(25));
@@ -44,9 +46,20 @@ class PayrollController extends Controller
     public function show(int $id): JsonResponse
     {
         $run = $this->run($id);
-        $slips = $run->payslips()->with(['employee:id,name,staff_no,job_title,phone,bank_name,account_number,account_name', 'lines'])->get()->sortBy(fn ($s) => $s->employee->name)->values();
+        $slips = $this->slipsFor($run);
 
-        return response()->json([...$run->toArray(), 'payslips' => $slips]);
+        // On a whole-business run a branch login is shown its own staff, so the totals on screen are theirs too.
+        $partial = $slips->count() !== $run->payslips()->count();
+
+        return response()->json([
+            ...$run->toArray(),
+            'payslips' => $slips,
+            'partial' => $partial,
+            // Showing a branch its own slips under a whole-business total would have the figures contradict the list,
+            // so the totals are re-added from what this viewer can actually see.
+            ...($partial ? ['total_gross' => (int) $slips->sum('gross'), 'total_net' => (int) $slips->sum('net'),
+                'total_deductions' => (int) $slips->sum(fn ($x) => $x->charges_total + $x->other_deductions)] : []),
+        ]);
     }
 
     public function store(Request $request): JsonResponse
@@ -71,14 +84,14 @@ class PayrollController extends Controller
 
     public function recalculate(int $id): JsonResponse
     {
-        $this->run($id);
+        $this->run($id, forWriting: true);
 
         return response()->json($this->service->recalculate($id));
     }
 
     public function addLine(Request $request, int $payslipId): JsonResponse
     {
-        $this->run((int) Payslip::findOrFail($payslipId)->payroll_run_id);
+        $this->run((int) Payslip::findOrFail($payslipId)->payroll_run_id, forWriting: true);
 
         $data = $request->validate([
             'kind' => ['required', Rule::in(['earning', 'deduction'])],
@@ -91,7 +104,7 @@ class PayrollController extends Controller
 
     public function removeLine(int $lineId): JsonResponse
     {
-        $this->run((int) Payslip::findOrFail(PayslipLine::findOrFail($lineId)->payslip_id)->payroll_run_id);
+        $this->run((int) Payslip::findOrFail(PayslipLine::findOrFail($lineId)->payslip_id)->payroll_run_id, forWriting: true);
         $this->service->removeLine($lineId);
 
         return response()->json(null, 204);
@@ -99,14 +112,14 @@ class PayrollController extends Controller
 
     public function approve(Request $request, int $id): JsonResponse
     {
-        $this->run($id);
+        $this->run($id, forWriting: true);
 
         return response()->json($this->service->approve($id, $request->user()));
     }
 
     public function pay(Request $request, int $id): JsonResponse
     {
-        $this->run($id);
+        $this->run($id, forWriting: true);
         $data = $request->validate(['method' => ['required', Rule::in(['cash', 'bank'])]]);
 
         return response()->json($this->service->pay($id, $data['method'], $request->user()));
@@ -114,7 +127,7 @@ class PayrollController extends Controller
 
     public function void(Request $request, int $id): JsonResponse
     {
-        $this->run($id);
+        $this->run($id, forWriting: true);
         $data = $request->validate(['reason' => ['required', 'string', 'max:255']]);
 
         return response()->json($this->service->void($id, $data['reason'], $request->user()));
@@ -137,13 +150,37 @@ class PayrollController extends Controller
     }
 
     /** The payroll run, if this person may work on it (a branch user only gets runs for their own branch). */
-    private function run(int $id): PayrollRun
+    /**
+     * The run, if this person may open it. A run belonging to another branch stays shut; one covering the whole
+     * business opens for everybody, because it pays their staff too. What they then see inside it is narrowed by
+     * {@see self::slipsFor()}.
+     */
+    private function run(int $id, bool $forWriting = false): PayrollRun
     {
         [, $allowed] = $this->scope();
         $run = PayrollRun::findOrFail($id);
-        abort_if($allowed !== null && ! in_array((int) $run->branch_id, $allowed, true), 403,
-            $run->branch_id ? 'This payroll run is for another branch.' : 'This payroll run covers the whole business, so only head office can open it.');
+
+        abort_if($allowed !== null && $run->branch_id !== null && ! in_array((int) $run->branch_id, $allowed, true), 403,
+            'This payroll run is for another branch.');
+
+        // Looking is one thing; changing a run that covers every branch is head office's to do.
+        abort_if($forWriting && $allowed !== null && $run->branch_id === null, 403,
+            'This payroll run covers the whole business, so only head office can change it.');
 
         return $run;
+    }
+
+    /**
+     * The payslips on a run that this person may see: on a whole-business run, a branch login sees the staff of its
+     * own branches and no one else's.
+     */
+    private function slipsFor(PayrollRun $run)
+    {
+        [, $allowed] = $this->scope();
+
+        return $run->payslips()
+            ->when($allowed !== null && $run->branch_id === null, fn ($q) => $q->whereHas('employee', fn ($e) => $e->whereIn('branch_id', $allowed)))
+            ->with(['employee:id,name,staff_no,job_title,phone,bank_name,account_number,account_name', 'lines'])
+            ->get()->sortBy(fn ($s) => $s->employee->name)->values();
     }
 }

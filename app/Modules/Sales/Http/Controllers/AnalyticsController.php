@@ -295,6 +295,11 @@ class AnalyticsController extends Controller
             $qty = (int) $g->sum('quantity');
             $revenue = (int) $g->sum('line_total');
             $cost = (int) $g->sum('cost_total');
+            // What the price list says one sells for — the same figure as on the products page. The money actually
+            // taken can be less, because a discount was given at the counter; that difference is its own column
+            // rather than being folded into the price, which made a product sold at list look sold below it.
+            $listed = (int) $g->sum(fn ($l) => (int) $l->list_price * (int) $l->quantity);
+            $given = max(0, $listed - $revenue);
             $now = $costs[$first->product_id] ?? null;
             $perBase = $now && $now->quantity > 0 ? $now->value / $now->quantity : null;
             $unit = $units[$first->unit_id] ?? null;
@@ -313,9 +318,11 @@ class AnalyticsController extends Controller
                 'unit' => Qty::isPiece($unit) ? null : $unit,
                 'quantity' => $qty,
                 'cost_price' => $costPrice,
-                'sell_price' => $qty > 0 ? (int) round($revenue / $qty) : 0,
+                'sell_price' => $qty > 0 ? (int) round($listed / $qty) : 0,
                 'cost' => $costPrice * $qty,
                 'revenue' => $revenue,
+                // Discounts given come off the profit, so the total still matches the money actually taken.
+                'discount' => $given,
                 'profit' => $revenue - $costPrice * $qty,
                 'priced' => $buyPrice !== null,
                 // What the sale was actually costed at in the books, when that is not the buying price.

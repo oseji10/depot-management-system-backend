@@ -240,23 +240,36 @@ class SaleController extends Controller
 
     private function load(int $id): Sale
     {
-        return $this->visible()->with([
+        return $this->visible(reading: true)->with([
             ...self::WITH, 'lines.product:id,name,sku,size_label', 'lines.unit:id,name',
             'payments.receiver:id,name', 'payments.terminal:id,name', 'payments.account:id,code,name', 'returns:id,sale_id,number,returned_at,total,applied_to_balance,refunded,exchange_credit,refund_method,settled,credit_status,credit_number', 'returns.lines:id,sale_return_id,sale_line_id,quantity,line_total',
         ])->findOrFail($id);
     }
 
-    /** Van Salesmen see only the sales they made themselves. */
-    private function visible(): Builder
+    /**
+     * Van salesmen work from their own sales: their sales list, and anything they can change, is what they sold.
+     *
+     * Reading a customer's receipt is the exception. A salesman standing in front of a customer has to be able to
+     * show what that customer bought and print the receipt again, whoever served them. A receipt belongs to the
+     * customer it was made out to, so that is where the exception stops: a walk-in sale another salesman rang up
+     * stays his own, and the branch the viewer belongs to applies throughout, so none of this leaves their depot.
+     */
+    private function visible(bool $reading = false): Builder
     {
         $user = request()->user();
+        if (! Warehouse::vanOf($user->id)) {
+            return Sale::query();
+        }
 
-        return Sale::query()->when(Warehouse::vanOf($user->id), fn ($q) => $q->where('created_by', $user->id));
+        return Sale::query()->where(fn ($q) => $reading
+            ? $q->where('created_by', $user->id)->orWhereNotNull('customer_id')
+            : $q->where('created_by', $user->id));
     }
 
     private function filtered(Request $request, bool $withStatus = true): Builder
     {
-        return $this->visible()
+        // Asking for one customer's orders is reading their history, so a van salesman sees all of it.
+        return $this->visible(reading: (bool) $request->query('customer_id'))
             ->when($withStatus && $request->query('status'), fn ($q, $v) => $q->where('status', $v))
             ->when($request->query('payment_status'), fn ($q, $v) => $q->where('payment_status', $v)->where('status', 'completed'))
             ->when($request->query('customer_id'), fn ($q, $v) => $q->where('customer_id', $v))

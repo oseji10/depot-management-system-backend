@@ -133,4 +133,57 @@ class ExplainProfitTest extends TestCase
         $this->assertSame(44_672, $row['costed_at']);
         $this->assertSame(4_243_840, $row['costed_total']);
     }
+
+    /**
+     * Pet Coke 50cl: 2,262 sold off a 4,950 price list, with 322,500 given away in counter discounts.
+     *
+     * The selling price column must read 4,950 — the price list, the same figure as on the products page — and not
+     * 4,807.43, which is what is left once the discounts are spread back over every bottle. The money given away is
+     * its own column, so it is visible rather than disguised as a lower price.
+     */
+    public function test_a_discount_shows_as_a_discount_and_not_as_a_lower_selling_price(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$store, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        Sanctum::actingAs($owner->refresh());
+
+        $unit = DB::table('units')->where('store_id', $store->id)->value('id');
+        $product = DB::table('products')->insertGetId(['store_id' => $store->id, 'sku' => 'PETCOKE50', 'name' => 'Pet Coke 50cl',
+            'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
+            'base_unit_id' => $unit, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('product_units')->insert(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
+            'factor' => 1, 'is_base' => true, 'is_active' => true, 'cost_price' => 4950, 'created_at' => now(), 'updated_at' => now()]);
+
+        $sale = DB::table('sales')->insertGetId([
+            'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
+            'warehouse_id' => DB::table('warehouses')->where('store_id', $store->id)->value('id'),
+            'number' => 'SAL-PC50', 'status' => 'completed', 'payment_status' => 'paid', 'channel' => 'counter',
+            'sold_at' => now()->subDay(), 'subtotal' => 1_087_440_000, 'discount_total' => 0, 'total' => 1_087_440_000,
+            'deposit_total' => 0, 'amount_paid' => 1_087_440_000, 'balance_due' => 0, 'cogs_total' => 0,
+            'created_by' => $owner->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // 2,004 at the full 4,950, then 258 at 1,250 off: 322,500 given away over 2,262 bottles.
+        DB::table('sale_lines')->insert([
+            ['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product, 'unit_id' => $unit, 'factor' => 1,
+                'quantity' => 2004, 'list_price' => 495_000, 'unit_price' => 495_000, 'line_total' => 991_980_000,
+                'cost_total' => 991_980_000, 'created_at' => now(), 'updated_at' => now()],
+            ['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product, 'unit_id' => $unit, 'factor' => 1,
+                'quantity' => 258, 'list_price' => 495_000, 'unit_price' => 370_000, 'line_total' => 95_460_000,
+                'cost_total' => 127_710_000, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+
+        $row = collect($this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())
+            ->assertOk()->json('profit_lines'))->firstWhere('id', $product);
+
+        $this->assertSame(2262, $row['quantity']);
+        $this->assertSame(495_000, $row['cost_price'], 'the products page says 4,950 is what one costs');
+        $this->assertSame(495_000, $row['sell_price'], 'the products page says 4,950 is what one sells for');
+        $this->assertSame(0, $row['sell_price'] - $row['cost_price'], 'bought and sold at the same price is no margin');
+        $this->assertSame(32_250_000, $row['discount'], 'the 322,500 given away is shown on its own');
+        // Spreading that back over every bottle is what used to read as the selling price: 4,807.43, not 4,950.
+        $this->assertSame(480_743, (int) round($row['revenue'] / $row['quantity']), 'the old figure, now shown as a discount instead');
+        // And the profit still reflects the money actually taken, so nothing is flattered.
+        $this->assertSame($row['revenue'] - $row['cost'], $row['profit']);
+        $this->assertTrue($row['profit'] < 0, 'giving a discount on a product sold at cost is a loss, and it shows');
+    }
 }
