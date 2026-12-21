@@ -72,6 +72,16 @@ class FuelController extends Controller
         return response()->json($this->station(FuelStation::findOrFail($id)), 201);
     }
 
+    /** Take back a top-up that went to the wrong station, or was entered twice. */
+    public function reverseTopUp(Request $request, int $id): JsonResponse
+    {
+        $data = $request->validate(['reason' => ['required', 'string', 'min:3', 'max:255']]);
+
+        $back = $this->service->reverseTopUp($id, $data['reason'], $request->user());
+
+        return response()->json($this->station(FuelStation::findOrFail($back->fuel_station_id)));
+    }
+
     public function entries(int $id): JsonResponse
     {
         $station = FuelStation::findOrFail($id);

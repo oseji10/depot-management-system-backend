@@ -673,4 +673,62 @@ class FieldSalesTest extends TestCase
         $this->putJson('/api/v1/target-rules', ['tiers' => [['min' => 100, 'pays' => 100], ['min' => 90, 'pays' => 60]], 'pay_lag' => 0])->assertOk();
         $this->getJson("/api/v1/targets?period={$period}")->assertJsonPath('rules.tiers.1.min', 90);
     }
+
+    /**
+     * Imprest a driver was given has to be spendable, and the spending has to turn up on the expenses page.
+     *
+     * A driver out on the road hands in receipts; the office enters them against that driver's trip. Until now
+     * only the driver's own phone could do it, so imprest handed out at the depot could never be spent down and
+     * nothing about it appeared under expenses at all.
+     */
+    public function test_the_office_can_spend_a_drivers_imprest_and_it_shows_under_expenses(): void
+    {
+        [$rep] = $this->rep('musa.imprest@a.test');
+        $trip = $this->issue($rep)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($this->owner);
+        $category = DB::table('expense_categories')->where('store_id', $this->store->id)->value('id');
+
+        // Before any imprest is given there is nothing to spend.
+        $this->postJson('/api/v1/expenses', ['category_id' => $category, 'amount' => 500_000, 'method' => 'imprest',
+            'trip_id' => $trip, 'branch_id' => $this->w1->branch_id])->assertStatus(422)
+            ->assertJsonPath('errors.trip_id.0', fn ($m) => str_contains((string) $m, 'No imprest was given'));
+
+        // 20,000 given to the driver for the trip.
+        $this->postJson("/api/v1/trips/{$trip}/imprest", ['amount' => 2_000_000, 'method' => 'cash'])->assertSuccessful();
+
+        // The office can see whose imprest is still unspent, and how much is left.
+        $open = collect($this->getJson('/api/v1/imprests/open-trips')->assertOk()->json('data'))->firstWhere('id', $trip);
+        $this->assertSame('Musa', $open['driver']);
+        $this->assertSame(2_000_000, $open['balance']);
+
+        // The office enters 7,500 the driver spent on loading.
+        $expense = $this->postJson('/api/v1/expenses', ['category_id' => $category, 'amount' => 750_000, 'method' => 'imprest',
+            'trip_id' => $trip, 'paid_to' => 'Loading boys', 'branch_id' => $this->w1->branch_id])->assertCreated()->json();
+        $this->assertSame('imprest', $expense['method']);
+
+        // It comes off the driver's float.
+        $this->assertSame(1_250_000, collect($this->getJson('/api/v1/imprests/open-trips')->assertOk()->json('data'))
+            ->firstWhere('id', $trip)['balance']);
+
+        // And it is on the expenses page, which is where it was missing before, named as the driver's imprest.
+        $onPage = collect($this->getJson('/api/v1/expenses')->assertOk()->json('data'))->firstWhere('id', $expense['id']);
+        $this->assertNotNull($onPage, 'an imprest expense belongs on the expenses page');
+        $this->assertSame('imprest', $onPage['method']);
+        $this->assertSame('Musa', $onPage['trip']['rep']['name'], 'and it says whose imprest it came out of');
+        $this->assertContains($expense['id'], array_column($this->getJson("/api/v1/expenses?trip_id={$trip}")->assertOk()->json('data'), 'id'));
+
+        // The money came off the imprest account, not the till.
+        $this->assertSame(750_000, (int) DB::table('journal_lines')
+            ->join('journal_entries', 'journal_entries.id', '=', 'journal_lines.journal_entry_id')
+            ->join('accounts', 'accounts.id', '=', 'journal_lines.account_id')
+            ->where('journal_entries.posting_key', "expense:{$expense['id']}")
+            ->where('accounts.code', '1400')->sum('journal_lines.credit'));
+
+        // A closed trip is settled, so nothing more can be charged to it.
+        $this->postJson("/api/v1/trips/{$trip}/check-in", ['close' => true, 'cash_handed_in' => 0, 'imprest_returned' => 1_250_000])->assertSuccessful();
+        $this->postJson('/api/v1/expenses', ['category_id' => $category, 'amount' => 100_000, 'method' => 'imprest',
+            'trip_id' => $trip, 'branch_id' => $this->w1->branch_id])->assertStatus(422)
+            ->assertJsonPath('errors.trip_id.0', fn ($m) => str_contains((string) $m, 'closed'));
+    }
 }

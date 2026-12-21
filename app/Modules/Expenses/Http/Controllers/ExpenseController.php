@@ -14,7 +14,7 @@ use Illuminate\Validation\Rule;
 
 class ExpenseController extends Controller
 {
-    private const WITH = ['category:id,name', 'branch:id,name', 'creator:id,name', 'trip:id,number'];
+    private const WITH = ['category:id,name', 'branch:id,name', 'creator:id,name', 'trip:id,number,rep_id', 'trip.rep:id,name'];
 
     public function __construct(private AccessScope $access, private ExpenseService $service)
     {
@@ -49,6 +49,8 @@ class ExpenseController extends Controller
             'category_id' => ['required', 'integer', Rule::exists('expense_categories', 'id')->where('store_id', $storeId)],
             'amount' => ['required', 'integer', 'min:1', 'max:100000000000'],
             'method' => ['required', Rule::in(Expense::METHODS)],
+            // Only for an imprest expense the office is entering for a driver: the trip the money was given for.
+            'trip_id' => ['nullable', 'integer'],
             'expense_date' => ['nullable', 'date_format:Y-m-d'],
             'paid_to' => ['nullable', 'string', 'max:120'],
             'description' => ['nullable', 'string', 'max:255'],

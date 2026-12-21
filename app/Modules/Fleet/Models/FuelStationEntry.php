@@ -13,7 +13,7 @@ class FuelStationEntry extends Model
 
     protected function casts(): array
     {
-        return ['amount' => 'integer', 'litres' => 'float', 'entry_date' => 'date:Y-m-d'];
+        return ['amount' => 'integer', 'litres' => 'float', 'entry_date' => 'date:Y-m-d', 'reversed_at' => 'datetime'];
     }
 
     public function station(): \Illuminate\Database\Eloquent\Relations\BelongsTo

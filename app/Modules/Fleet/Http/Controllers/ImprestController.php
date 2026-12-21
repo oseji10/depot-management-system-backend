@@ -27,6 +27,27 @@ class ImprestController extends Controller
         return response()->json($rows);
     }
 
+    /**
+     * Open trips that have imprest on them, with what is left to spend.
+     *
+     * This is what the office picks from when entering what a driver spent: the driver's name, the trip, and how
+     * much of their float is still unspent.
+     */
+    public function open(): JsonResponse
+    {
+        $rows = Imprest::where('status', 'issued')->with(['trip:id,number,status', 'driver:id,name'])->get()
+            ->filter(fn (Imprest $i) => $i->trip && $i->trip->status === 'open')
+            ->groupBy('trip_id');
+
+        return response()->json(['data' => $rows->map(function ($group) {
+            $first = $group->first();
+            $s = $this->service->summary($first->trip);
+
+            return ['id' => $first->trip->id, 'number' => $first->trip->number, 'driver' => $first->driver?->name,
+                'issued' => $s['issued'], 'spent' => $s['spent'], 'balance' => $s['balance']];
+        })->values()->sortByDesc('id')->values()]);
+    }
+
     public function issue(Request $request, int $tripId): JsonResponse
     {
         $data = $request->validate([

@@ -57,4 +57,41 @@ class FuelUsageTest extends TestCase
         $this->assertSame(0, $this->getJson('/api/v1/fuel-usage?month='.now()->subMonthNoOverflow()->format('Y-m'))->json('total.amount'));
         $this->getJson('/api/v1/fuel-usage?period=5')->assertStatus(422);
     }
+
+    /** Victor's case: a top-up went to the wrong station and had to come back off it. */
+    public function test_a_top_up_put_on_the_wrong_station_can_be_taken_back(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        Sanctum::actingAs($owner->refresh());
+
+        $wrong = $this->postJson('/api/v1/fuel-stations', ['name' => 'Oando'])->assertCreated()->json('id');
+        $right = $this->postJson('/api/v1/fuel-stations', ['name' => 'Total'])->assertCreated()->json('id');
+
+        // 100 litres for 90,000 went onto the wrong station.
+        $this->postJson("/api/v1/fuel-stations/{$wrong}/top-up", ['amount' => 9_000_000, 'litres' => 100, 'method' => 'cash'])->assertSuccessful();
+        $entry = collect($this->getJson("/api/v1/fuel-stations/{$wrong}/entries")->assertOk()->json())->firstWhere('type', 'top_up');
+        $this->assertSame(9_000_000, (int) $entry['amount']);
+
+        // Taking it back empties the station, money and litres both.
+        $after = $this->postJson("/api/v1/fuel-entries/{$entry['id']}/reverse", ['reason' => 'Went to the wrong station'])->assertOk()->json();
+        $this->assertSame(0, (int) $after['balance']);
+        $this->assertEquals(0, $after['litres']);
+        $this->assertNull($after['price_per_litre'], 'the rate came from that top-up, so it goes with it');
+
+        // The top-up is still on the history, marked as undone, with the entry that took it back beside it.
+        $entries = collect($this->getJson("/api/v1/fuel-stations/{$wrong}/entries")->assertOk()->json());
+        $this->assertNotNull($entries->firstWhere('id', $entry['id'])['reversed_at']);
+        $this->assertSame(-9_000_000, (int) $entries->firstWhere('type', 'reversal')['amount']);
+
+        // It cannot be taken back twice.
+        $this->postJson("/api/v1/fuel-entries/{$entry['id']}/reverse", ['reason' => 'again'])->assertStatus(422);
+
+        // And once vouchers have drawn on a top-up, it is too late: void those first.
+        $this->postJson("/api/v1/fuel-stations/{$right}/top-up", ['amount' => 9_000_000, 'litres' => 100, 'method' => 'cash'])->assertSuccessful();
+        $used = collect($this->getJson("/api/v1/fuel-stations/{$right}/entries")->assertOk()->json())->firstWhere('type', 'top_up');
+        $this->postJson('/api/v1/fuel-vouchers', ['fuel_station_id' => $right, 'recipient_type' => 'other', 'recipient_name' => 'Ali', 'litres' => 40, 'vehicle' => 'KJA-1'])->assertCreated();
+        $this->postJson("/api/v1/fuel-entries/{$used['id']}/reverse", ['reason' => 'wrong station'])->assertStatus(422)
+            ->assertJsonPath('message', fn ($m) => str_contains((string) $m, 'void those vouchers') || str_contains((string) $m, 'Void those vouchers'));
+    }
 }

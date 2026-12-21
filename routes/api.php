@@ -320,6 +320,7 @@ Route::prefix('v1')->group(function () {
         // Field sales: salesperson accounts, issuing stock to their van, and checking it back in
         Route::get('field/me', [TripController::class, 'mine']);
         Route::get('imprests', [ImprestController::class, 'index'])->middleware('can:imprest.view');
+        Route::get('imprests/open-trips', [ImprestController::class, 'open'])->middleware('can:imprest.view');
         Route::post('trips/{tripId}/imprest', [ImprestController::class, 'issue'])->middleware('can:imprest.manage');
         Route::post('imprests/{id}/void', [ImprestController::class, 'void'])->middleware('can:imprest.manage');
 
@@ -394,6 +395,7 @@ Route::prefix('v1')->group(function () {
         Route::get('fuel-history', [FuelController::class, 'history'])->middleware('can:fuel.view');
         Route::get('fuel-usage', [FuelController::class, 'usage'])->middleware('can:fuel.view');
         Route::get('fuel-stations/{id}/entries', [FuelController::class, 'entries'])->middleware('can:fuel.view');
+        Route::post('fuel-entries/{id}/reverse', [FuelController::class, 'reverseTopUp'])->middleware('can:fuel.manage');
         Route::get('fuel-vouchers', [FuelController::class, 'vouchers'])->middleware('can:fuel.view');
         Route::post('fuel-vouchers', [FuelController::class, 'issue'])->middleware('can:fuel.manage');
         Route::get('fuel-vouchers/people', [FuelController::class, 'people'])->middleware('can:fuel.manage');

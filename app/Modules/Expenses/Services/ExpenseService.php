@@ -7,9 +7,11 @@ use App\Modules\Accounting\Models\JournalEntry;
 use App\Modules\Accounting\Services\Ledger;
 use App\Modules\Expenses\Models\Expense;
 use App\Modules\Expenses\Models\ExpenseCategory;
+use App\Modules\Fleet\Models\Imprest;
 use App\Modules\FieldSales\Models\Trip;
 use App\Modules\Inventory\Services\DocumentNumber;
 use App\Modules\Organization\Models\Warehouse;
+use App\Support\Tenancy\AccessScope;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -38,7 +40,32 @@ class ExpenseService
 
             $van = Warehouse::vanOf($actor->id);
             $trip = $van ? Trip::withoutGlobalScopes()->where('van_warehouse_id', $van->id)->where('status', 'open')->first() : null;
-            $branchId = $van?->branch_id ?? $actor->branch_id ?? ($data['branch_id'] ?? null);
+
+            // The depot can also spend a driver's imprest on their behalf — a driver out on the road hands in the
+            // receipts and the office enters them. They say which trip the money was given for, and the spending
+            // comes off that imprest exactly as if the driver had logged it themselves.
+            if (! $van && ($data['method'] ?? null) === 'imprest') {
+                // Looked up past the branch scope, then checked by hand: head office is not tied to a branch, but a
+                // branch login must not be able to charge a trip that belongs to another branch.
+                $trip = Trip::withoutGlobalScopes()->where('store_id', $storeId)->find($data['trip_id'] ?? 0);
+
+                if ($trip && app(AccessScope::class)->isBranchLocked()
+                    && ! in_array((int) $trip->branch_id, app(AccessScope::class)->allowedBranches($actor), true)) {
+                    $trip = null;
+                }
+
+                if (! $trip) {
+                    throw ValidationException::withMessages(['trip_id' => 'Choose the trip the imprest was given for.']);
+                }
+                if ($trip->status !== 'open') {
+                    throw ValidationException::withMessages(['trip_id' => 'That trip has been closed and its imprest settled, so nothing more can be charged to it.']);
+                }
+                if (! Imprest::where('trip_id', $trip->id)->where('status', 'issued')->exists()) {
+                    throw ValidationException::withMessages(['trip_id' => 'No imprest was given for that trip, so there is nothing to spend.']);
+                }
+            }
+
+            $branchId = $van?->branch_id ?? $trip?->branch_id ?? $actor->branch_id ?? ($data['branch_id'] ?? null);
 
             if (! $branchId) {
                 throw ValidationException::withMessages(['branch_id' => 'Choose the branch this expense belongs to.']);
@@ -49,8 +76,7 @@ class ExpenseService
             }
 
             // A driver on a trip spends from the imprest they were given, never from the sales they collect.
-            // Anyone else cannot claim 'imprest' because there is no trip to charge it to.
-            $method = $trip ? 'imprest' : $data['method'];
+            $method = $van && $trip ? 'imprest' : $data['method'];
 
             if ($method === 'imprest' && ! $trip) {
                 throw ValidationException::withMessages(['method' => 'Imprest can only be used for expenses on a trip.']);

@@ -115,6 +115,56 @@ class FuelService
     }
 
     /** A driver handed a voucher back unused: the litres and the money go back to the station's balance, and the reason is kept. */
+    /**
+     * Take a top-up back off a station: the money and the litres both come off, and the ledger entry is reversed.
+     *
+     * Topping up the wrong station is an easy mistake and until now there was no way back from it. The top-up is
+     * not deleted — it stays on the station's history marked as undone, with a matching entry taking the litres and
+     * the money back off, so the two stations' books both tell the truth about what happened.
+     */
+    public function reverseTopUp(int $entryId, string $reason, User $actor): FuelStationEntry
+    {
+        return DB::transaction(function () use ($entryId, $reason, $actor) {
+            $entry = FuelStationEntry::lockForUpdate()->findOrFail($entryId);
+
+            abort_unless($entry->type === 'top_up', 422, 'Only a top-up can be taken back.');
+            abort_if($entry->reversed_at !== null, 422, 'This top-up has already been taken back.');
+
+            $station = FuelStation::findOrFail($entry->fuel_station_id);
+            $amount = (int) $entry->amount;
+            $litres = $entry->litres === null ? null : (float) $entry->litres;
+
+            // Taking back more than is left would leave the station owing fuel it never had.
+            abort_if($station->balance() - $amount < 0, 422,
+                'That top-up has already been spent on vouchers, so it cannot be taken back. Void those vouchers first.');
+            abort_if($litres !== null && round($station->litresBalance() - $litres, 2) < 0, 422,
+                'Those litres have already been drawn on vouchers, so they cannot be taken back. Void those vouchers first.');
+
+            $back = FuelStationEntry::create([
+                'store_id' => $entry->store_id, 'fuel_station_id' => $entry->fuel_station_id, 'type' => 'reversal',
+                'amount' => -$amount, 'litres' => $litres === null ? null : -$litres,
+                'entry_date' => now()->toDateString(), 'method' => $entry->method,
+                'reference' => $entry->reference, 'reverses_entry_id' => $entry->id, 'created_by' => $actor->id,
+            ]);
+
+            $posted = JournalEntry::withoutGlobalScopes()->where('store_id', $entry->store_id)
+                ->where('posting_key', "fuel-topup:{$entry->id}")->first();
+            if ($posted && $posted->reversed_at === null) {
+                $this->ledger->reverse($posted->id, $actor, "Fuel top-up to {$station->name} taken back: {$reason}");
+            }
+
+            $entry->update(['reversed_at' => now(), 'reverse_reason' => $reason]);
+
+            // The station's usual rate came from this top-up, so it falls back to the last one that still stands.
+            $last = FuelStationEntry::where('fuel_station_id', $station->id)->where('type', 'top_up')
+                ->whereNull('reversed_at')->whereNotNull('litres')->where('litres', '>', 0)
+                ->orderByDesc('entry_date')->orderByDesc('id')->first();
+            $station->update(['price_per_litre' => $last ? (int) round($last->amount / $last->litres) : null]);
+
+            return $back;
+        });
+    }
+
     public function void(int $id, string $reason, User $actor): FuelVoucher
     {
         return DB::transaction(function () use ($id, $reason, $actor) {
