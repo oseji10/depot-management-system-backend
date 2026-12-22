@@ -126,6 +126,12 @@ class ReturnService
                 abort_if(blank($data['note'] ?? null), 422, 'Say why no credit is given.');
                 $r->update(['credit_status' => 'none', 'credited_at' => now(), 'credited_by' => $actor->id, 'credit_note' => $data['note']]);
 
+                // The goods came back whether or not anything was credited, so the sale has to say what is still
+                // out there. This was only recorded when a credit note was issued, which left the sale claiming
+                // nothing had been returned while the returns beneath it said otherwise.
+                $sale = Sale::lockForUpdate()->find($r->sale_id);
+                $sale?->update(['returned_total' => (int) $sale->returned_total + (int) $r->total]);
+
                 return $r;
             }
 

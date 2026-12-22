@@ -24,7 +24,9 @@ class SaleController extends Controller
     public function index(Request $request): JsonResponse
     {
         $rows = $this->filtered($request)
-            ->with(self::WITH)->withCount(['lines', 'returns', 'returns as open_credit_notes' => fn ($q) => $q->where('credit_status', 'issued')->whereRaw('(total - applied_to_balance - refunded - settled) > 0'), 'returns as awaiting_credit' => fn ($q) => $q->where('credit_status', 'pending')])
+            ->with(self::WITH)->withCount(['lines', 'returns', 'returns as open_credit_notes' => fn ($q) => $q->where('credit_status', 'issued')->whereRaw('(total - applied_to_balance - refunded - settled) > 0'), 'returns as awaiting_credit' => fn ($q) => $q->where('credit_status', 'pending'),
+                // So a sale that took goods back without crediting anything is not labelled as having a credit note.
+                'returns as issued_credit_notes' => fn ($q) => $q->where('credit_status', 'issued')])
             ->orderByDesc('sold_at')->orderByDesc('id')
             ->paginate(min((int) $request->query('per_page', 25), 100));
 

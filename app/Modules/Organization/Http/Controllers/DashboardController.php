@@ -11,6 +11,8 @@ use App\Modules\Inventory\Models\ReorderLevel;
 use App\Modules\Inventory\Models\StockBalance;
 use App\Modules\Sales\Models\Sale;
 use App\Modules\Sales\Models\SaleLine;
+use App\Modules\Catalogue\Models\Product;
+use App\Support\Qty;
 use App\Support\Tenancy\StoreScope;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -89,9 +91,17 @@ class DashboardController extends Controller
             ->when(app(\App\Support\Tenancy\AccessScope::class)->branchId(), fn ($q, $b) => $q->where('sales.branch_id', $b))
             ->when(app(\App\Support\Tenancy\AccessScope::class)->storeId(), fn ($q, $st) => $q->where('sales.store_id', $st))
             ->groupBy('sale_lines.product_id', 'products.name')
-            ->selectRaw('sale_lines.product_id, products.name, SUM(sale_lines.quantity) AS units, SUM(sale_lines.line_total) AS revenue')
-            ->orderByDesc('revenue')->limit(5)->get()
-            ->map(fn ($r) => ['product_id' => $r->product_id, 'name' => $r->name, 'units' => (int) $r->units, 'revenue' => (int) $r->revenue]);
+            // Counted in the bottles themselves. Adding the quantities as they were sold puts crates, half crates
+            // and six-packs in one pile, and the figure then matches neither the revenue nor anything countable.
+            ->selectRaw('sale_lines.product_id, products.name, SUM(sale_lines.quantity * GREATEST(sale_lines.factor, 1)) AS units, SUM(sale_lines.line_total) AS revenue')
+            ->orderByDesc('revenue')->limit(5)->get();
+
+        $topProducts = Product::with('units.unit')->whereIn('id', $top->pluck('product_id'))->get()->keyBy('id');
+        $top = $top->map(fn ($r) => ['product_id' => $r->product_id, 'name' => $r->name,
+            'units' => (int) $r->units,
+            // Written back out the way the depot counts them: "191 Crates + 1 Half crate + 1 Sixbottles".
+            'units_text' => isset($topProducts[$r->product_id]) ? Qty::variations($topProducts[$r->product_id], (int) $r->units) : (string) (int) $r->units,
+            'revenue' => (int) $r->revenue]);
 
         return [
             'today' => ['total' => (int) $done()->where('sold_at', '>=', $today)->sum('total'), 'orders' => $done()->where('sold_at', '>=', $today)->count()],

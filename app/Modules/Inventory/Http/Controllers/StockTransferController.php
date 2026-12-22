@@ -33,7 +33,7 @@ class StockTransferController extends Controller
     /** @return array<string, \Closure|string> */
     private static function withEnds(): array
     {
-        $open = fn ($q) => $q->withoutGlobalScope(BranchScope::class)->select('id', 'name');
+        $open = fn ($q) => $q->withoutGlobalScope(BranchScope::class)->select('id', 'name', 'branch_id');
 
         return ['fromWarehouse' => $open, 'toWarehouse' => $open, 'creator:id,name'];
     }

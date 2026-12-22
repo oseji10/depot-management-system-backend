@@ -313,4 +313,63 @@ class ExplainProfitTest extends TestCase
         $this->assertSame(-450_000, $perf['profit'], 'selling at cost and giving 4,500 away is a loss, not a profit');
         $this->assertSame($profit['profit'], $perf['profit'], 'and both tables must say the same thing');
     }
+
+    /**
+     * Victor's RGB Coke: 191 crates, a half crate and a six-pack, all of the same product.
+     *
+     * Product performance added those three quantities together and printed 193. Multiplied by the crate price that
+     * matched nothing, and the depot lost confidence in every figure on the page. Counted in bottles and written
+     * back out in whole variations, the quantity and the revenue agree exactly.
+     */
+    public function test_a_product_sold_in_several_variations_is_not_counted_as_one_pile(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$store, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        Sanctum::actingAs($owner->refresh());
+
+        $bottle = DB::table('units')->where('store_id', $store->id)->value('id');
+        $mk = fn (string $name) => DB::table('units')->insertGetId(['store_id' => $store->id, 'name' => $name,
+            'abbreviation' => strtolower(substr(str_replace(' ', '', $name), 0, 6)), 'created_at' => now(), 'updated_at' => now()]);
+        $crate = $mk('FULL CRATE');
+        $half = $mk('HALF CRATE');
+        $six = $mk('SIXBOTTLES');
+
+        $product = DB::table('products')->insertGetId(['store_id' => $store->id, 'sku' => 'RGBCOKE', 'name' => 'RGB Coke 50cl',
+            'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
+            'base_unit_id' => $bottle, 'kind' => 'regular', 'created_at' => now(), 'updated_at' => now()]);
+        foreach ([[$bottle, 1, true, 250], [$crate, 24, false, 6000], [$half, 12, false, 3000], [$six, 6, false, 1500]] as [$u, $f, $isBase, $price]) {
+            $pu = DB::table('product_units')->insertGetId(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $u,
+                'factor' => $f, 'is_base' => $isBase, 'is_active' => true, 'cost_price' => $price, 'created_at' => now(), 'updated_at' => now()]);
+            DB::table('product_prices')->insert(['store_id' => $store->id, 'product_unit_id' => $pu, 'price' => $price,
+                'price_list_id' => DB::table('price_lists')->where('store_id', $store->id)->where('is_default', true)->value('id'),
+                'created_at' => now(), 'updated_at' => now()]);
+        }
+
+        $sale = DB::table('sales')->insertGetId([
+            'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
+            'warehouse_id' => DB::table('warehouses')->where('store_id', $store->id)->value('id'),
+            'number' => 'SAL-RGB', 'status' => 'completed', 'payment_status' => 'paid', 'channel' => 'counter',
+            'sold_at' => now()->subDay(), 'subtotal' => 115_050_000, 'discount_total' => 0, 'total' => 115_050_000,
+            'deposit_total' => 0, 'amount_paid' => 115_050_000, 'balance_due' => 0, 'cogs_total' => 0,
+            'created_by' => $owner->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        foreach ([[$crate, 24, 191, 600_000], [$half, 12, 1, 300_000], [$six, 6, 1, 150_000]] as [$u, $f, $qty, $price]) {
+            DB::table('sale_lines')->insert(['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product,
+                'unit_id' => $u, 'factor' => $f, 'quantity' => $qty, 'list_price' => $price, 'unit_price' => $price,
+                'line_total' => $qty * $price, 'cost_total' => $qty * $price, 'created_at' => now(), 'updated_at' => now()]);
+        }
+
+        $row = collect($this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())
+            ->assertOk()->json('products'))->firstWhere('id', $product);
+
+        $this->assertSame(115_050_000, $row['revenue'], 'the revenue was never the problem');
+        $this->assertNotSame(193, $row['units'], 'crates, half crates and six-packs are not 193 of anything');
+        $this->assertSame(191 * 24 + 12 + 6, $row['units'], 'counted in the bottles themselves');
+
+        // Written back out the way the depot counts, every part of it multiplies out to the revenue.
+        $this->assertStringContainsString('191', $row['units_text']);
+        $this->assertStringContainsString('HALF CRATE', $row['units_text']);
+        $this->assertStringContainsString('SIXBOTTLES', $row['units_text']);
+        $this->assertSame(191 * 600_000 + 300_000 + 150_000, $row['revenue'], 'and it reconciles to the last naira');
+    }
 }

@@ -136,7 +136,9 @@ class AnalyticsController extends Controller
                 'returns' => $returned,
                 'return_count' => $returns->count(),
                 'customers' => $buyerCount,
-                'units' => (int) $lines->sum('quantity'), // as sold (2 Larges = 2), never pieces
+                // Counted in base units across every product, so a crate and a bottle are not treated as one
+                // thing apiece. It is a volume figure for comparing one period with another, not a stock count.
+                'units' => (int) $lines->sum(fn ($l) => (int) $l->quantity * max(1, (int) $l->factor)),
                 'avg_spend' => $buyerCount ? intdiv((int) $named->sum('total'), $buyerCount) : 0,
                 'new_customers' => $newCustomers->count(),
             ],
@@ -363,18 +365,24 @@ class AnalyticsController extends Controller
     {
         if ($lines->isEmpty()) { return []; }
 
-        $names = Product::whereIn('id', $lines->pluck('product_id')->unique())->pluck('name', 'id');
+        $products = Product::with('units.unit')->whereIn('id', $lines->pluck('product_id')->unique())->get()->keyBy('id');
+        $names = $products->map(fn ($p) => $p->name);
         $buy = $this->buyPrices($lines);
 
-        return $lines->groupBy('product_id')->map(function ($g, $id) use ($names, $buy) {
+        return $lines->groupBy('product_id')->map(function ($g, $id) use ($names, $products, $buy) {
             $revenue = (int) $g->sum('line_total');
             // Each way the product is sold is costed at its own buying price; where none is set, what the sale was
             // costed at stands in, so a product with no price on it is not reported as pure profit.
             $cost = (int) $g->sum(fn ($l) => $this->atBuyPrice($l, $buy));
 
+            // Counted in the bottles themselves and then written back out in whole variations. Adding the
+            // quantities as they were sold put 191 crates, a half crate and a six-pack together and called it 193,
+            // which multiplied by the crate price matched nothing and made the whole table look wrong.
+            $base = (int) $g->sum(fn ($l) => (int) $l->quantity * max(1, (int) $l->factor));
+
             return ['id' => (int) $id, 'name' => $names[$id] ?? 'Product',
-                'units' => (int) $g->sum('quantity'), 'revenue' => $revenue, 'cost' => $cost,
-                'profit' => $revenue - $cost];
+                'units' => $base, 'units_text' => isset($products[$id]) ? Qty::variations($products[$id], $base) : (string) $base,
+                'revenue' => $revenue, 'cost' => $cost, 'profit' => $revenue - $cost];
         })->sortByDesc('revenue')->values()->take(25)->all();
     }
 

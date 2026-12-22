@@ -55,6 +55,22 @@ class Qty
 
             return is_int($n) || floor($n) == $n ? number_format((int) $n) : rtrim(rtrim(number_format($n, 2), '0'), '.');
         }
+        return self::variations($product, $qty, $whole);
+    }
+
+    /**
+     * The same goods written out in whole variations, largest first: "191 FULL CRATE + 1 HALF CRATE + 1 SIXBOTTLES".
+     *
+     * Reports need this even for a Regular product, where text() gives a plain count in the biggest variation. A
+     * plain count cannot be multiplied back out to the money: the odd half crate and six-pack are missing from it,
+     * and a depot checking its own figures finds them short.
+     */
+    public static function variations(Product $product, int $qty, bool $whole = true): string
+    {
+        $product->loadMissing('units.unit');
+        $base = $product->units->firstWhere('is_base', true)?->unit?->name;
+        $base = self::isPiece($base) ? null : $base;
+
         $packs = $product->units->where('is_base', false)->where('is_group', false)->where('factor', '>', 1);
         $live = $packs->where('is_active', true);
         $packs = ($live->isNotEmpty() ? $live : $packs->sortByDesc('factor')->take(1))->sortByDesc('factor')->values();
