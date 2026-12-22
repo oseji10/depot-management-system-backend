@@ -30,6 +30,8 @@ class Permissions
         ],
         'Sales' => [
             'sales.view', 'sales.create', 'sales.discount', 'sales.refund', 'sales.import', 'sales.amend',
+            // Agreeing to credit the depot has let out of the door. Give it to whoever signs off on credit.
+            'sales.approve_credit',
             'terminals.view', 'terminals.manage',
             'customers.view', 'customers.manage',
             'proformas.view', 'proformas.manage',

@@ -129,6 +129,7 @@ class FieldSalesTest extends TestCase
         Sanctum::actingAs($rep);
 
         return $this->postJson('/api/v1/sales', array_merge([
+            'customer_id' => $this->someCustomer(),
             'warehouse_id' => $van->id,
             'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => $bottles]],
             'payments' => $payments,
@@ -245,7 +246,7 @@ class FieldSalesTest extends TestCase
         $this->sellFromVan($rep, $otherVan)->assertForbidden();           // someone else's van
 
         Sanctum::actingAs($rep);
-        $this->postJson('/api/v1/sales', [                                // the main warehouse
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(),                                 // the main warehouse
             'warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 60_000]],
         ])->assertForbidden();
@@ -254,7 +255,7 @@ class FieldSalesTest extends TestCase
 
         // a manager cannot sell out of a salesperson's van either
         Sanctum::actingAs($this->owner);
-        $this->postJson('/api/v1/sales', [
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 
             'warehouse_id' => $van->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 60_000]],
         ])->assertForbidden();
@@ -281,8 +282,11 @@ class FieldSalesTest extends TestCase
         $theirs = $this->sellFromVan($other, $otherVan, 6, [['method' => 'cash', 'amount' => 360_000]])->assertCreated()->json('id');
 
         Sanctum::actingAs($rep);
+        // His sales list stays his own.
         $this->assertSame([$mine], collect($this->getJson('/api/v1/sales')->json('data'))->pluck('id')->all());
-        $this->getJson("/api/v1/sales/{$theirs}")->assertNotFound();
+        // Every sale is made out to a customer now, and a receipt belongs to the customer it was made out to, so he
+        // can open another rep's sale to print it again. What he still cannot do is touch the money on it.
+        $this->getJson("/api/v1/sales/{$theirs}")->assertOk();
         $this->postJson("/api/v1/sales/{$theirs}/payments", ['method' => 'cash', 'amount' => 1])->assertNotFound();
         $this->getJson('/api/v1/dashboard/summary')->assertOk()->assertJsonPath('sales', null);
         $this->getJson('/api/v1/field/me')->assertOk()->assertJsonPath('report.totals.sold', 6)->assertJsonPath('van.id', $van->id);
@@ -730,5 +734,80 @@ class FieldSalesTest extends TestCase
         $this->postJson('/api/v1/expenses', ['category_id' => $category, 'amount' => 100_000, 'method' => 'imprest',
             'trip_id' => $trip, 'branch_id' => $this->w1->branch_id])->assertStatus(422)
             ->assertJsonPath('errors.trip_id.0', fn ($m) => str_contains((string) $m, 'closed'));
+    }
+
+    /**
+     * The whole of a transfer goes onto a van salesman in one go.
+     *
+     * The main warehouse sends stock to the other branch and the driver carries it there, so the branch was then
+     * loading the very same goods onto the very same driver, product by product. One action does the lot.
+     */
+    public function test_a_transfer_can_be_loaded_onto_a_van_salesman_in_one_go(): void
+    {
+        [$rep, $van] = $this->rep('jeje.driver@a.test');
+        Sanctum::actingAs($this->owner);
+
+        // A second warehouse to send the goods to, in the same branch as the van.
+        $to = Warehouse::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $van->branch_id,
+            'name' => 'Jeje store', 'code' => 'JJW', 'type' => 'standard', 'is_active' => true]);
+
+        $transfer = $this->postJson('/api/v1/stock-transfers', [
+            'from_warehouse_id' => $this->w1->id, 'to_warehouse_id' => $to->id,
+            'lines' => [['product_id' => $this->coke->id, 'quantity' => 120]],
+        ])->assertCreated()->json();
+
+        // One call puts the entire transfer on his van.
+        $report = $this->postJson("/api/v1/stock-transfers/{$transfer['id']}/load-van", ['rep_id' => $rep->id])
+            ->assertCreated()->json();
+
+        $this->assertSame(120, (int) collect($report['lines'])->firstWhere('product_id', $this->coke->id)['issued'],
+            'everything on the transfer is on the van');
+        $this->assertSame(0, (int) DB::table('stock_balances')->where('warehouse_id', $to->id)
+            ->where('product_id', $this->coke->id)->sum('quantity'), 'and it has left the receiving warehouse');
+
+        // He can sell it straight away.
+        Sanctum::actingAs($rep);
+        $this->sellFromVan($rep, $van, 12, [['method' => 'cash', 'amount' => 720_000]])->assertCreated();
+
+        // And it cannot be loaded a second time.
+        Sanctum::actingAs($this->owner);
+        $this->postJson("/api/v1/stock-transfers/{$transfer['id']}/load-van", ['rep_id' => $rep->id])->assertStatus(422)
+            ->assertJsonPath('message', fn ($m) => str_contains((string) $m, 'already gone onto a van'));
+    }
+
+    /** Credit that walks out of the door waits for somebody to agree to it. */
+    public function test_a_credit_sale_waits_for_approval(): void
+    {
+        [$rep, $van] = $this->rep('credit.driver@a.test');
+        $this->issue($rep)->assertCreated();
+
+        // Half paid, so half is owed.
+        $sale = $this->sellFromVan($rep, $van, 12, [['method' => 'cash', 'amount' => 360_000]])->assertCreated()->json();
+        $this->assertSame('pending', $sale['approval_status'], 'credit waits to be agreed');
+
+        // A sale paid in full needs nobody.
+        $paid = $this->sellFromVan($rep, $van, 6, [['method' => 'cash', 'amount' => 360_000]])->assertCreated()->json();
+        $this->assertSame('approved', $paid['approval_status']);
+
+        // The salesman cannot wave his own credit through.
+        Sanctum::actingAs($rep);
+        $this->postJson("/api/v1/sales/{$sale['id']}/credit-decision", ['decision' => 'approved'])->assertForbidden();
+
+        // Head office can, and it is recorded against them.
+        Sanctum::actingAs($this->owner);
+        $out = $this->postJson("/api/v1/sales/{$sale['id']}/credit-decision", ['decision' => 'approved', 'note' => 'Known customer'])
+            ->assertOk()->json();
+        $this->assertSame('approved', $out['approval_status']);
+        $this->assertSame($this->owner->id, (int) $out['approved_by']);
+
+        // Once decided it is not decided again.
+        $this->postJson("/api/v1/sales/{$sale['id']}/credit-decision", ['decision' => 'rejected'])->assertStatus(422);
+
+        // And the people who sign off can pull up just what is waiting.
+        $waiting = $this->sellFromVan($rep, $van, 6, [])->assertCreated()->json();
+        Sanctum::actingAs($this->owner);
+        $ids = array_column($this->getJson('/api/v1/sales?approval_status=pending')->assertOk()->json('data'), 'id');
+        $this->assertContains($waiting['id'], $ids);
+        $this->assertNotContains($sale['id'], $ids, 'what has been decided is off the list');
     }
 }

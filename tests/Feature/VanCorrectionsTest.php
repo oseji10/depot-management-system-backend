@@ -130,6 +130,7 @@ class VanCorrectionsTest extends TestCase
         Sanctum::actingAs($rep);
 
         return $this->postJson('/api/v1/sales', array_merge([
+            'customer_id' => $this->someCustomer(),
             'warehouse_id' => $van->id,
             'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => $bottles]],
             'payments' => $payments,
@@ -165,7 +166,7 @@ class VanCorrectionsTest extends TestCase
         Sanctum::actingAs($this->owner);
         $wrong = Customer::create(['store_id' => $this->store->id, 'name' => 'Gloria A', 'type' => 'retail', 'credit_limit' => 10_000_000]);
         $right = Customer::create(['store_id' => $this->store->id, 'name' => 'Gloria B', 'type' => 'retail', 'credit_limit' => 0]);
-        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $wrong->id,
+        $sale = $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'customer_id' => $wrong->id,
             'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]], 'payments' => [['method' => 'cash', 'amount' => 20_000]]])->assertCreated()->json();
 
         // B is cash-only, so cannot take over what is still owed; walk-in cannot either.
@@ -280,7 +281,7 @@ class VanCorrectionsTest extends TestCase
         Sanctum::actingAs($this->staff('sales_cashier', 'cash@a.test'));
         $this->getJson('/api/v1/van-sales/trips')->assertOk()->assertJsonPath('data.0.rep.id', $rep->id);
         $this->getJson("/api/v1/van-sales/trips/{$trip}/catalogue")->assertOk()->assertJsonPath('warehouse.id', $van->id);
-        $s = $this->postJson("/api/v1/van-sales/trips/{$trip}/sales", [
+        $s = $this->postJson("/api/v1/van-sales/trips/{$trip}/sales", ['customer_id' => $this->someCustomer(),
             'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]], 'payments' => [['method' => 'cash', 'amount' => 1_240_000]],
         ])->assertCreated()->json();
 
@@ -301,7 +302,7 @@ class VanCorrectionsTest extends TestCase
 
         // He sold 2 crates on the road: only 1 is on the van, so the office turns it down.
         Sanctum::actingAs($rep);
-        $item = ['type' => 'sale', 'client_ref' => 's-auto-1', 'data' => ['lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
+        $item = ['type' => 'sale', 'client_ref' => 's-auto-1', 'data' => ['customer_id' => $this->someCustomer(), 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
             'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]];
         $this->postJson('/api/v1/field/sync', ['items' => [$item]])->assertOk()->assertJsonPath('results.0.status', 'rejected');
         $this->assertDatabaseHas('sync_issues', ['client_ref' => 's-auto-1', 'status' => 'open']);
@@ -326,6 +327,7 @@ class VanCorrectionsTest extends TestCase
         $this->issue($rep, 1)->assertCreated();
         Sanctum::actingAs($rep);
         $this->postJson('/api/v1/field/sync', ['items' => [['type' => 'sale', 'client_ref' => 's-auto-2', 'data' => [
+            'customer_id' => $this->someCustomer(),
             'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]], 'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]]]])
             ->assertJsonPath('results.0.status', 'rejected');
 
@@ -392,7 +394,7 @@ class VanCorrectionsTest extends TestCase
         $this->issue($rep, 2)->assertCreated();
         $this->sellFromVan($rep, $van, 12)->assertCreated();
         Sanctum::actingAs($this->owner);
-        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated();
 
         $names = collect($this->getJson('/api/v1/sales/sellers')->assertOk()->json('data'))->pluck('id')->all();
@@ -495,7 +497,7 @@ class VanCorrectionsTest extends TestCase
         Sanctum::actingAs($this->owner);
         $customer = \App\Modules\Sales\Models\Customer::create(['store_id' => $this->store->id, 'name' => 'Ada Retail', 'phone' => '0811', 'credit_limit' => 5_000_000, 'is_active' => true]);
         // 3 crates, 1 crate paid: 2 crates (₦12,400) still owed.
-        $saleId = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $customer->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 3]],
+        $saleId = $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'customer_id' => $customer->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 3]],
             'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated()->json('id');
         $lineId = DB::table('sale_lines')->where('sale_id', $saleId)->value('id');
         $stock = $this->onHand($this->w1->id);
@@ -539,7 +541,7 @@ class VanCorrectionsTest extends TestCase
     public function test_more_of_a_product_added_to_a_sale_joins_its_line(): void
     {
         Sanctum::actingAs($this->owner);
-        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+        $sale = $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated()->json('id');
         $r = $this->postJson("/api/v1/sales/{$sale}/lines", ['lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
             'payments' => [['method' => 'cash', 'amount' => 1_240_000]]])->assertOk()->json();
@@ -595,7 +597,7 @@ class VanCorrectionsTest extends TestCase
     {
         Sanctum::actingAs($this->owner);
         $c = Customer::create(['store_id' => $this->store->id, 'first_name' => 'Musa', 'last_name' => 'Bello', 'business_name' => 'Bello Stores', 'type' => 'retail', 'credit_limit' => 0]);
-        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $c->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+        $sale = $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'customer_id' => $c->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 620_000]]])->assertCreated()->json('id');
         $r = $this->getJson("/api/v1/sales/{$sale}")->assertOk()->json('customer');
         $this->assertSame(['Musa', 'Bello', 'Bello Stores'], [$r['first_name'], $r['last_name'], $r['business_name']]);

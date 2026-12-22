@@ -255,4 +255,62 @@ class ExplainProfitTest extends TestCase
         $this->assertSame(($row['sell_price'] - $row['cost_price']) * $row['quantity'] - $row['discount'], $row['profit'],
             'the row reads across: difference times quantity, less what was given away');
     }
+
+    /**
+     * The two tables on the analytics page have to agree with each other and with the products page.
+     *
+     * Product performance used to fetch its own copy of the lines and cost them at the running average, so it could
+     * report a different quantity from the profit table right below it, and show a profit on a product bought and
+     * sold at the same price.
+     */
+    public function test_product_performance_agrees_with_the_profit_table(): void
+    {
+        $this->seed(PermissionSeeder::class);
+        [$store, $owner] = app(StoreProvisioner::class)->provision(['name' => 'A', 'owner_name' => 'Ada', 'owner_email' => 'ada@a.test', 'owner_password' => 'password123']);
+        Sanctum::actingAs($owner->refresh());
+
+        $unit = DB::table('units')->where('store_id', $store->id)->value('id');
+        $product = DB::table('products')->insertGetId(['store_id' => $store->id, 'sku' => 'RGBFANTA', 'name' => 'RGB Fanta 50cl',
+            'category_id' => DB::table('product_categories')->where('store_id', $store->id)->value('id'),
+            'base_unit_id' => $unit, 'created_at' => now(), 'updated_at' => now()]);
+        // Bought at 6,000 and sold at 6,000: the products page shows the same figure twice.
+        $pu = DB::table('product_units')->insertGetId(['store_id' => $store->id, 'product_id' => $product, 'unit_id' => $unit,
+            'factor' => 1, 'is_base' => true, 'is_active' => true, 'cost_price' => 6000, 'created_at' => now(), 'updated_at' => now()]);
+        DB::table('product_prices')->insert(['store_id' => $store->id, 'product_unit_id' => $pu, 'price' => 6000,
+            'price_list_id' => DB::table('price_lists')->where('store_id', $store->id)->where('is_default', true)->value('id'),
+            'created_at' => now(), 'updated_at' => now()]);
+
+        $sale = DB::table('sales')->insertGetId([
+            'store_id' => $store->id, 'branch_id' => DB::table('branches')->where('store_id', $store->id)->value('id'),
+            'warehouse_id' => DB::table('warehouses')->where('store_id', $store->id)->value('id'),
+            'number' => 'SAL-FANTA', 'status' => 'completed', 'payment_status' => 'paid', 'channel' => 'counter',
+            'sold_at' => now()->subDay(), 'subtotal' => 27_750_000, 'discount_total' => 0, 'total' => 27_750_000,
+            'deposit_total' => 0, 'amount_paid' => 27_750_000, 'balance_due' => 0, 'cogs_total' => 0,
+            'created_by' => $owner->id, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        // 47 crates: 44 at the list 6,000 and 3 discounted by 1,500 each — 4,500 given away, as on Victor's screen.
+        // The stock was costed low on the books, which is exactly what used to show up as profit.
+        DB::table('sale_lines')->insert([
+            ['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product, 'unit_id' => $unit, 'factor' => 1,
+                'quantity' => 44, 'list_price' => 600_000, 'unit_price' => 600_000, 'line_total' => 26_400_000,
+                'cost_total' => 26_260_431, 'created_at' => now(), 'updated_at' => now()],
+            ['store_id' => $store->id, 'sale_id' => $sale, 'product_id' => $product, 'unit_id' => $unit, 'factor' => 1,
+                'quantity' => 3, 'list_price' => 600_000, 'unit_price' => 450_000, 'line_total' => 1_350_000,
+                'cost_total' => 1_789_569, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+
+        $d = $this->getJson('/api/v1/analytics?from='.now()->subDays(30)->toDateString().'&to='.now()->toDateString())->assertOk()->json();
+        $perf = collect($d['products'])->firstWhere('id', $product);
+        $profit = collect($d['profit_lines'])->firstWhere('id', $product);
+
+        // Both tables count the same goods.
+        $this->assertSame(47, $perf['units']);
+        $this->assertSame($profit['quantity'], $perf['units'], 'the two tables must not disagree on how many were sold');
+
+        // Bought and sold at 6,000, so 47 crates cost 282,000 whatever the books say the stock cost.
+        $this->assertSame(28_200_000, $perf['cost']);
+        $this->assertSame(27_750_000, $perf['revenue'], 'revenue is the money actually taken');
+        $this->assertSame(-450_000, $perf['profit'], 'selling at cost and giving 4,500 away is a loss, not a profit');
+        $this->assertSame($profit['profit'], $perf['profit'], 'and both tables must say the same thing');
+    }
 }

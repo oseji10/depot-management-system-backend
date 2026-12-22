@@ -44,7 +44,7 @@ class AnyVariationSizesTest extends TestCase
 
     private function sell(int $productId, int $unitId, int $qty, int $kobo): void
     {
-        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w->id, 'lines' => [['product_id' => $productId, 'unit_id' => $unitId, 'quantity' => $qty]],
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w->id, 'lines' => [['product_id' => $productId, 'unit_id' => $unitId, 'quantity' => $qty]],
             'payments' => [['method' => 'cash', 'amount' => $kobo]]])->assertCreated();
     }
 

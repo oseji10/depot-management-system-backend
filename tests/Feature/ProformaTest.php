@@ -153,7 +153,7 @@ class ProformaTest extends TestCase
         // A customer who has bought cannot be deleted; one who has not, can.
         $buyer = Customer::create(['store_id' => $this->store->id, 'name' => 'Buyer', 'type' => 'retail', 'phone' => '08030000001']);
         $idle = Customer::create(['store_id' => $this->store->id, 'name' => 'Idle', 'type' => 'retail', 'phone' => '08030000002']);
-        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $buyer->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => 1]], 'payments' => [['method' => 'cash', 'amount' => 60_000]]])->assertCreated();
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'customer_id' => $buyer->id, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => 1]], 'payments' => [['method' => 'cash', 'amount' => 60_000]]])->assertCreated();
         $this->deleteJson("/api/v1/customers/{$buyer->id}")->assertUnprocessable();
         $this->deleteJson("/api/v1/customers/{$idle->id}")->assertNoContent();
         $this->assertSoftDeleted('customers', ['id' => $idle->id]);

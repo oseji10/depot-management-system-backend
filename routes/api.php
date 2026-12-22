@@ -226,6 +226,7 @@ Route::prefix('v1')->group(function () {
         Route::get('stock-transfers/destinations', [StockTransferController::class, 'destinations'])->middleware('can:inventory.transfer');
         Route::post('stock-transfers', [StockTransferController::class, 'store'])->middleware('can:inventory.transfer');
         Route::get('stock-transfers/{id}', [StockTransferController::class, 'show'])->middleware('can:inventory.view');
+        Route::post('stock-transfers/{id}/load-van', [StockTransferController::class, 'loadVan'])->middleware('can:trips.manage');
 
         Route::get('stock-counts', [StockCountController::class, 'index'])->middleware('can:inventory.view');
         Route::post('stock-counts', [StockCountController::class, 'store'])->middleware('can:inventory.count');
@@ -309,6 +310,7 @@ Route::prefix('v1')->group(function () {
         Route::get('sales/{id}/returnable', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'returnable'])->middleware('can:sales.refund');
         Route::post('sales/{id}/returns', [\App\Modules\Sales\Http\Controllers\SaleReturnController::class, 'store'])->middleware('can:sales.refund');
         Route::post('sales/{id}/void', [SaleController::class, 'void'])->middleware('can:sales.refund');
+        Route::post('sales/{id}/credit-decision', [SaleController::class, 'decideCredit'])->middleware('can:sales.approve_credit');
         Route::post('sales/{id}/customer', [SaleController::class, 'changeCustomer'])->middleware('can:sales.refund');
         // Fixing what was left out (accountants and cashiers): add items to a sale, or enter a van salesman's forgotten sale.
         Route::get('sales/{id}/catalogue', [SaleController::class, 'catalogueFor'])->middleware('can:sales.amend');

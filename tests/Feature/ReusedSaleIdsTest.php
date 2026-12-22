@@ -40,7 +40,7 @@ class ReusedSaleIdsTest extends TestCase
 
     private function sell(Warehouse $w, array $p, int $qty, int $naira): int
     {
-        return $this->postJson('/api/v1/sales', ['warehouse_id' => $w->id, 'lines' => [['product_id' => $p['id'], 'unit_id' => $p['units'][0]['unit_id'], 'quantity' => $qty]],
+        return $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $w->id, 'lines' => [['product_id' => $p['id'], 'unit_id' => $p['units'][0]['unit_id'], 'quantity' => $qty]],
             'payments' => [['method' => 'cash', 'amount' => $naira * 100 * $qty]]])->assertCreated()->json('id');
     }
 

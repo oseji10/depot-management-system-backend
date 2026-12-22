@@ -8,6 +8,9 @@ use App\Modules\Inventory\Models\StockTransfer;
 use App\Modules\Inventory\Services\DocumentNumber;
 use App\Modules\Inventory\Services\StockService;
 use App\Modules\Inventory\Support\StockStatus;
+use App\Models\User;
+use App\Modules\Catalogue\Models\Product;
+use App\Modules\FieldSales\Services\TripService;
 use App\Modules\Organization\Models\Warehouse;
 use App\Support\Packaging;
 use App\Support\Tenancy\AccessScope;
@@ -81,6 +84,50 @@ class StockTransferController extends Controller
         });
 
         return response()->json($transfer);
+    }
+
+    /**
+     * Put everything on a transfer straight onto a van salesman, in one go.
+     *
+     * The depot's stock reaches the other branch on a van: the store keeper sends it from the main warehouse, the
+     * driver carries it over, and the branch then has to load the same goods onto that same driver line by line.
+     * This does the whole transfer at once, so nobody ticks off twenty products to get back where they started.
+     */
+    public function loadVan(Request $request, int $id): JsonResponse
+    {
+        $storeId = $this->access->requireStoreId();
+
+        $data = $request->validate([
+            'rep_id' => ['required', 'integer'],
+            'vehicle_id' => ['nullable', 'integer', Rule::exists('vehicles', 'id')->where('store_id', $storeId)],
+            'pos_terminal_id' => ['nullable', 'integer', Rule::exists('pos_terminals', 'id')->where('store_id', $storeId)],
+            'note' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        $transfer = $this->visible()->with('lines')->findOrFail($id);
+
+        abort_if($transfer->van_loaded_at !== null, 422,
+            'This transfer has already gone onto a van. Load anything else from the warehouse itself.');
+
+        $rep = User::query()->visibleToActor()->findOrFail($data['rep_id']);
+        $to = Warehouse::findOrFail($transfer->to_warehouse_id);
+
+        // Transfer lines are kept in pieces with no variation, so each goes out in the product's own base unit:
+        // the same goods, written the way the product is counted.
+        $bases = Product::whereIn('id', $transfer->lines->pluck('product_id')->unique())->pluck('base_unit_id', 'id');
+        $lines = $transfer->lines
+            ->filter(fn ($l) => (int) $l->quantity > 0 && ($bases[$l->product_id] ?? null) !== null)
+            ->map(fn ($l) => ['product_id' => (int) $l->product_id, 'unit_id' => (int) $bases[$l->product_id], 'quantity' => (int) $l->quantity])
+            ->values()->all();
+
+        abort_if($lines === [], 422, 'There is nothing on this transfer to load.');
+
+        $trip = app(TripService::class)->issue($rep, $to, $lines, $data['note'] ?? "From transfer {$transfer->number}",
+            $request->user(), $data['vehicle_id'] ?? null, $data['pos_terminal_id'] ?? null);
+
+        $transfer->forceFill(['van_trip_id' => $trip->id, 'van_loaded_at' => now()])->save();
+
+        return response()->json(app(TripService::class)->report($trip), 201);
     }
 
     public function store(Request $request, DocumentNumber $numbers): JsonResponse

@@ -32,10 +32,39 @@ class DashboardController extends Controller
             'stores' => $request->user()->is_super_admin
                 ? Store::withoutGlobalScope(StoreScope::class)->where('is_active', true)->count()
                 : null,
-            'branches' => Branch::where('is_active', true)->count(),
-            'warehouses' => Warehouse::where('is_active', true)->where('type', 'standard')->count(),
-            'users' => User::visibleToActor()->where('users.is_active', true)->count(),
+            // These four describe the business, not the branch picker above them: head office looking at one branch
+            // was being told the business had one branch and a dozen users, because the counts were narrowed to
+            // whatever was selected. A branch login still sees only its own.
+            ...$this->estate($request->user()),
         ]);
+    }
+
+    /**
+     * How many branches, depot warehouses and people the business has.
+     *
+     * Vans are warehouses in the books, so they are counted on their own rather than swelling the warehouse figure:
+     * a depot with one store and eight vans has one warehouse, not nine.
+     */
+    private function estate(User $actor): array
+    {
+        $scope = app(\App\Support\Tenancy\AccessScope::class);
+        $whole = ! $scope->isBranchLocked();
+
+        $branches = Branch::query()->when($whole, fn ($q) => $q->withoutGlobalScope(\App\Support\Tenancy\BranchScope::class));
+        $warehouses = fn (string $type) => Warehouse::query()
+            ->when($whole, fn ($q) => $q->withoutGlobalScope(\App\Support\Tenancy\BranchScope::class))
+            ->where('is_active', true)->where('type', $type)->count();
+
+        return [
+            'branches' => $branches->where('is_active', true)->count(),
+            'warehouses' => $warehouses('standard'),
+            'vans' => $warehouses('van'),
+            // visibleToActor narrows to the branch that is selected, which is right for a list of people to manage
+            // but not for "how many people work here", so head office counts the whole business instead.
+            'users' => ($whole && ($storeId = $scope->storeId()) !== null
+                ? User::query()->where('users.store_id', $storeId)
+                : User::visibleToActor())->where('users.is_active', true)->count(),
+        ];
     }
 
     /** Today, this month, what is owed, the last 14 days and the best sellers. All branch-scoped for branch users. */

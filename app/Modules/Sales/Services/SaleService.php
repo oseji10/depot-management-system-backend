@@ -106,6 +106,9 @@ class SaleService
                 'customer_id' => $customer?->id, 'number' => $this->numbers->next($storeId, 'SAL'),
                 'client_ref' => $ref, 'offline' => (bool) ($opts['offline'] ?? false), 'synced_at' => ($opts['offline'] ?? false) ? now() : null, 'channel' => $data['channel'] ?? 'counter', 'status' => 'completed',
                 'payment_status' => $due === 0 ? 'paid' : ($paid === 0 ? 'unpaid' : 'partial'),
+                // Goods that leave with money still owing wait for someone to agree to the credit. The sale is done
+                // and the stock has gone; this is the depot's own sign-off, not a gate at the counter.
+                'approval_status' => $due > 0 ? 'pending' : 'approved',
                 'sold_at' => $soldAt, 'subtotal' => $subtotal, 'discount_total' => $subtotal - $total, 'total' => $total, 'deposit_total' => $deposit,
                 'amount_paid' => $paid, 'balance_due' => $due, 'created_by' => $seller->id,
                 'note' => $seller->id !== $actor->id ? trim(($data['note'] ?? '').' (Recorded at the depot by '.$actor->name.')') : ($data['note'] ?? null),
@@ -550,15 +553,18 @@ class SaleService
         return array_map(fn ($l) => $l['mix_group'] ? [...$l, 'mix_label' => $labels[$l['mix_group']]] : $l, $lines);
     }
 
-    /** Anything not paid on the spot becomes credit, which needs a named customer with room under their limit. */
+    /**
+     * Every sale is made out to a named customer.
+     *
+     * The till used to allow a walk-in with nobody attached, which left those sales out of the customer's history
+     * and out of what they are owed or owe. A sale on credit always needed a name; now all of them do.
+     */
     private function customerFor(?int $customerId, int $due, int $storeId, bool $skipLimit = false): ?Customer
     {
         if ($customerId === null) {
-            if ($due > 0) {
-                throw ValidationException::withMessages(['customer_id' => 'Choose a customer to sell on credit, or take the full payment now.']);
-            }
-
-            return null;
+            throw ValidationException::withMessages(['customer_id' => $due > 0
+                ? 'Choose a customer to sell on credit, or take the full payment now.'
+                : 'Choose a customer for this sale.']);
         }
 
         $customer = Customer::lockForUpdate()->find($customerId);

@@ -254,6 +254,35 @@ class SaleController extends Controller
      * customer it was made out to, so that is where the exception stops: a walk-in sale another salesman rang up
      * stays his own, and the branch the viewer belongs to applies throughout, so none of this leaves their depot.
      */
+    /**
+     * Agree to the credit on a sale, or turn it down.
+     *
+     * The goods are already gone and the books are already posted, so this records the depot's decision rather
+     * than moving anything. Turning one down marks it and says why; voiding the sale, if it comes to that, is a
+     * separate deliberate act so nobody reverses stock by accident while reviewing a list.
+     */
+    public function decideCredit(Request $request, int $id): JsonResponse
+    {
+        $data = $request->validate([
+            'decision' => ['required', Rule::in(['approved', 'rejected'])],
+            'note' => ['nullable', 'string', 'max:255'],
+        ]);
+
+        $sale = $this->visible(reading: true)->findOrFail($id);
+
+        abort_if($sale->status === 'void', 422, 'That sale has been voided.');
+        abort_if($sale->approval_status !== 'pending', 422, 'That sale is not waiting for a decision.');
+
+        $sale->forceFill([
+            'approval_status' => $data['decision'],
+            'approved_by' => $request->user()->id,
+            'approved_at' => now(),
+            'approval_note' => $data['note'] ?? null,
+        ])->save();
+
+        return response()->json($this->load($sale->id));
+    }
+
     private function visible(bool $reading = false): Builder
     {
         $user = request()->user();
@@ -272,6 +301,8 @@ class SaleController extends Controller
         return $this->visible(reading: (bool) $request->query('customer_id'))
             ->when($withStatus && $request->query('status'), fn ($q, $v) => $q->where('status', $v))
             ->when($request->query('payment_status'), fn ($q, $v) => $q->where('payment_status', $v)->where('status', 'completed'))
+            // So the people who sign off on credit can pull up just what is waiting for them.
+            ->when($request->query('approval_status'), fn ($q, $v) => $q->where('approval_status', $v)->where('status', 'completed'))
             ->when($request->query('customer_id'), fn ($q, $v) => $q->where('customer_id', $v))
             // One member of staff: the sales they made (a van salesman's sales entered for him count as his).
             ->when($request->query('created_by'), fn ($q, $v) => $q->where('created_by', $v))

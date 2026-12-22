@@ -62,7 +62,7 @@ class AnalyticsController extends Controller
             'by_weekday' => $this->weekdays($cur['sales']),
             'by_hour' => $this->hours($cur['sales']),
             'by_branch' => $this->branches($cur['sales'], $cur['expenses']),
-            'products' => $this->products($cur['sales']),
+            'products' => $this->products($cur['lines']),
             'profit_lines' => $this->profitLines($cur['lines']),
             'customers' => $this->customers($cur['sales'], $from, $to),
             'expenses_by_category' => $this->expenseCategories($cur['expenses']),
@@ -349,19 +349,33 @@ class AnalyticsController extends Controller
         })->sortByDesc('profit')->values()->take(50)->all();
     }
 
-    private function products($sales): array
+    /**
+     * How each product moved in the period.
+     *
+     * It is given the very same lines the profit table is given, because the two sit on one page and used to be
+     * counted separately: this one fetched its own copy, so the quantities could disagree with the table below it.
+     *
+     * Profit is worked out from what the depot pays for one, the figure on the products page — not from the running
+     * average the stock happened to be costed at. A product bought and sold at the same price makes nothing, and
+     * that is what it now says; where it was discounted at the counter it shows the loss rather than a profit.
+     */
+    private function products($lines): array
     {
-        if ($sales->isEmpty()) { return []; }
+        if ($lines->isEmpty()) { return []; }
 
-        $lines = SaleLine::query()->whereIn('sale_id', $sales->pluck('id'))->get(['product_id', 'quantity', 'factor', 'line_total', 'cost_total']);
         $names = Product::whereIn('id', $lines->pluck('product_id')->unique())->pluck('name', 'id');
+        $buy = $this->buyPrices($lines);
 
-        return $lines->groupBy('product_id')->map(fn ($g, $id) => [
-            'id' => (int) $id, 'name' => $names[$id] ?? 'Product',
-            'units' => (int) $g->sum('quantity'),
-            'revenue' => (int) $g->sum('line_total'), 'cost' => (int) $g->sum('cost_total'),
-            'profit' => (int) $g->sum('line_total') - (int) $g->sum('cost_total'),
-        ])->sortByDesc('revenue')->values()->take(25)->all();
+        return $lines->groupBy('product_id')->map(function ($g, $id) use ($names, $buy) {
+            $revenue = (int) $g->sum('line_total');
+            // Each way the product is sold is costed at its own buying price; where none is set, what the sale was
+            // costed at stands in, so a product with no price on it is not reported as pure profit.
+            $cost = (int) $g->sum(fn ($l) => $this->atBuyPrice($l, $buy));
+
+            return ['id' => (int) $id, 'name' => $names[$id] ?? 'Product',
+                'units' => (int) $g->sum('quantity'), 'revenue' => $revenue, 'cost' => $cost,
+                'profit' => $revenue - $cost];
+        })->sortByDesc('revenue')->values()->take(25)->all();
     }
 
     private function customers($sales, Carbon $from, Carbon $to): array

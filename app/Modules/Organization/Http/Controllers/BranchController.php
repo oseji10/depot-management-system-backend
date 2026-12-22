@@ -19,7 +19,15 @@ class BranchController extends Controller
     {
         $branches = Branch::query()
             ->with('store:id,name')
-            ->withCount(['warehouses', 'users'])
+            // A van is a warehouse in the books, which is how a branch with one store came to say it had nine:
+            // the drivers' vans were being counted as depot warehouses. The page counts the depot's own, and the
+            // vans are counted beside them. Users are counted the same way the rest of the app counts them, so the
+            // branches page and the dashboard cannot disagree.
+            ->withCount([
+                'warehouses as warehouses_count' => fn ($q) => $q->where('type', 'standard')->where('is_active', true),
+                'warehouses as vans_count' => fn ($q) => $q->where('type', 'van')->where('is_active', true),
+                'users as users_count' => fn ($q) => $q->where('users.is_active', true),
+            ])
             ->when($request->query('search'), fn ($q, $s) => $q->where(
                 fn ($w) => $w->where('name', 'like', "%{$s}%")->orWhere('code', 'like', "%{$s}%")
             ))

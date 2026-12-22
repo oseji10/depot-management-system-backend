@@ -113,7 +113,7 @@ class ProductSellModesTest extends TestCase
         $this->assertSame(2, $pack['stock']);
 
         // Selling 2 Party packs takes 8 Coke and 8 Fanta; a single Coke takes one Coke.
-        $sale = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id,
+        $sale = $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id,
             'lines' => [['product_id' => $cokeP->id, 'unit_id' => $this->unitId($cokeP, 'Party pack'), 'quantity' => 2], ['product_id' => $cokeP->id, 'unit_id' => $small, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 810_000]],
         ])->assertCreated()->json('id');
@@ -128,9 +128,9 @@ class ProductSellModesTest extends TestCase
         // Switching Regular off stops single Coke being sold; the Party pack still sells.
         $this->putJson("/api/v1/products/{$cokeP->id}", ['name' => 'Coke 50cl', 'sku' => 'COKE50', 'packaging' => $tetra, 'category_id' => $this->category,
             'sells_single' => false, 'sells_variations' => false, 'sells_group' => true])->assertOk();
-        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $cokeP->id, 'unit_id' => $small, 'quantity' => 1]],
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $cokeP->id, 'unit_id' => $small, 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 50_000]]])->assertStatus(422);
-        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $cokeP->id, 'unit_id' => $this->unitId($cokeP, 'Party pack'), 'quantity' => 1]],
+        $this->postJson('/api/v1/sales', ['customer_id' => $this->someCustomer(), 'warehouse_id' => $this->w1->id, 'lines' => [['product_id' => $cokeP->id, 'unit_id' => $this->unitId($cokeP, 'Party pack'), 'quantity' => 1]],
             'payments' => [['method' => 'cash', 'amount' => 380_000]]])->assertCreated();
 
         // Nothing switched on is refused.
