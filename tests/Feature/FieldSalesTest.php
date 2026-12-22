@@ -685,6 +685,38 @@ class FieldSalesTest extends TestCase
      * only the driver's own phone could do it, so imprest handed out at the depot could never be spent down and
      * nothing about it appeared under expenses at all.
      */
+    /**
+     * The driver spends the running money himself.
+     *
+     * His trip page showed Given / Spent / Left and nothing else, so there was no way for him to say where the money
+     * went: the office had to key it in for him. He posts it the same way, and it comes off the same float.
+     */
+    public function test_a_van_salesman_records_what_he_spent_out_of_his_own_imprest(): void
+    {
+        [$rep, $van] = $this->rep('musa.spends@a.test');
+        $trip = $this->issue($rep)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($this->owner);
+        $category = DB::table('expense_categories')->where('store_id', $this->store->id)->value('id');
+        $this->postJson("/api/v1/trips/{$trip}/imprest", ['amount' => 2_000_000, 'method' => 'cash'])->assertSuccessful();
+
+        // The driver himself, from his own phone.
+        Sanctum::actingAs($rep);
+        $expense = $this->postJson('/api/v1/expenses', [
+            'category_id' => $category, 'amount' => 600_000, 'method' => 'imprest', 'trip_id' => $trip,
+            'paid_to' => 'Park ticket',
+        ])->assertCreated()->json();
+
+        $this->assertSame('imprest', $expense['method'], 'what a driver spends on the road comes out of his imprest');
+
+        // It comes off his float, and the office can see it did.
+        Sanctum::actingAs($this->owner);
+        $this->assertSame(1_400_000, collect($this->getJson('/api/v1/imprests/open-trips')->assertOk()->json('data'))
+            ->firstWhere('id', $trip)['balance']);
+        $this->assertSame('imprest', collect($this->getJson('/api/v1/expenses')->assertOk()->json('data'))
+            ->firstWhere('id', $expense['id'])['method']);
+    }
+
     public function test_the_office_can_spend_a_drivers_imprest_and_it_shows_under_expenses(): void
     {
         [$rep] = $this->rep('musa.imprest@a.test');
