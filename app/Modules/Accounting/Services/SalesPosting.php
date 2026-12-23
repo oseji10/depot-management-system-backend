@@ -115,6 +115,25 @@ class SalesPosting
         }
     }
 
+    /**
+     * Goods back with no credit note raised: Dr Sales / Cr Trade Receivables.
+     *
+     * The same reversal a credit note makes, without the document. The sale stops asking the customer to pay for
+     * goods that are back on the shelf, so receivables has to come down by the same amount or the ledger goes on
+     * carrying a debt the sale no longer shows.
+     */
+    public function uncreditedReturn(SaleReturn $r, User $actor): void
+    {
+        $this->ledger->post($r->store_id, [
+            'date' => ($r->credited_at ?? now())->toDateString(), 'branch_id' => $r->branch_id, 'source' => $r, 'user_id' => $actor->id,
+            'memo' => "Return {$r->number} taken back, no credit note", 'posting_key' => "salereturn:{$r->id}",
+            'lines' => [
+                ['account' => 'sales', 'debit' => $r->total],
+                ['account' => 'receivables', 'credit' => $r->total],
+            ],
+        ]);
+    }
+
     /** Money handed back later on a credit note:  Dr Trade Receivables / Cr Cash on Hand (cash) or the bank account it left from. */
     public function creditNoteSettlement(\App\Modules\Sales\Models\CreditNoteSettlement $s, SaleReturn $cn, User $actor): void
     {

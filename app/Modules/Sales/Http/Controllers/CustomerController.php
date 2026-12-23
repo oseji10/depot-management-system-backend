@@ -19,11 +19,12 @@ class CustomerController extends Controller
 
     public function index(Request $request): JsonResponse
     {
-        // A van salesman with routes sees their routes' customers unless they ask for everyone.
-        $routeCustomers = $request->boolean('all_routes') ? null : \App\Modules\FieldSales\Services\RepRoutes::customerIds((int) $request->user()->id);
-
+        // Everyone sees the whole customer book. Routes used to narrow this list for the van salesmen who had one,
+        // so two men on the same depot saw different customers and the one with a route could not sell to a customer
+        // standing in front of him. Routes still say who a rep normally calls on; they no longer hide anybody.
         $paginator = Customer::query()
-            ->when($routeCustomers !== null, fn ($q) => $q->whereIn('id', $routeCustomers))
+            ->when($request->query('route'), fn ($q, $id) => $q->whereIn('id', DB::table('customer_group_members')
+                ->where('customer_group_id', (int) $id)->select('customer_id')))
             ->when($request->query('search'), fn ($q, $s) => $q->where(
                 fn ($w) => $w->where('name', 'like', "%{$s}%")->orWhere('phone', 'like', "%{$s}%")
                     ->orWhere('first_name', 'like', "%{$s}%")->orWhere('last_name', 'like', "%{$s}%")->orWhere('business_name', 'like', "%{$s}%")

@@ -492,6 +492,76 @@ class VanCorrectionsTest extends TestCase
         $this->assertSame(36, collect($r['lines'])->firstWhere('product_id', $this->coke->id)['issued']);
     }
 
+    /**
+     * Goods handed back stop being owed for.
+     *
+     * Closing a return with no credit note left the sale's balance where it was, so a sale could say the customer
+     * kept 203,000 of goods and still owed 212,900 — and the depot would chase the difference for crates sitting
+     * back in the warehouse.
+     */
+    public function test_a_return_closed_with_no_credit_still_comes_off_what_is_owed(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $customer = \App\Modules\Sales\Models\Customer::create(['store_id' => $this->store->id, 'name' => 'Peace Soakf', 'phone' => '0899', 'credit_limit' => 50_000_000, 'is_active' => true]);
+
+        // 3 crates on credit, nothing paid.
+        $saleId = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $customer->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 3]], 'payments' => []])
+            ->assertCreated()->json('id');
+        $lineId = DB::table('sale_lines')->where('sale_id', $saleId)->value('id');
+        $owed = (int) DB::table('sales')->where('id', $saleId)->value('balance_due');
+        $crate = (int) DB::table('sale_lines')->where('id', $lineId)->value('unit_price');
+
+        $r = $this->postJson("/api/v1/sales/{$saleId}/returns", ['reason' => 'Short delivery',
+            'lines' => [['sale_line_id' => $lineId, 'quantity' => 1]]])->assertCreated()->json('id');
+        $this->postJson("/api/v1/returns/{$r}/credit", ['none' => true, 'note' => 'Driver took it back'])
+            ->assertOk()->assertJsonPath('credit_status', 'none');
+
+        $sale = DB::table('sales')->where('id', $saleId)->first();
+        $this->assertSame($crate, (int) $sale->returned_total, 'the crate is recorded as returned');
+        $this->assertSame($owed - $crate, (int) $sale->balance_due, 'and is no longer owed for');
+        $this->assertSame((int) $sale->total - (int) $sale->returned_total, (int) $sale->balance_due,
+            'what is still to pay matches the goods the customer kept');
+    }
+
+    /**
+     * The migration that corrects the sales already on the books.
+     *
+     * Returns closed with no credit note before this change left their sales still asking to be paid, and left
+     * nothing in the ledger. The migration puts both right, and leaves alone whatever it has already touched.
+     */
+    public function test_sales_closed_with_no_credit_before_this_change_are_put_right(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $customer = \App\Modules\Sales\Models\Customer::create(['store_id' => $this->store->id, 'name' => 'Legacy Store', 'phone' => '0877', 'credit_limit' => 50_000_000, 'is_active' => true]);
+
+        $saleId = $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $customer->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 3]], 'payments' => []])
+            ->assertCreated()->json('id');
+        $lineId = DB::table('sale_lines')->where('sale_id', $saleId)->value('id');
+
+        $r = $this->postJson("/api/v1/sales/{$saleId}/returns", ['reason' => 'Short', 'lines' => [['sale_line_id' => $lineId, 'quantity' => 1]]])->assertCreated()->json('id');
+        $this->postJson("/api/v1/returns/{$r}/credit", ['none' => true, 'note' => 'Taken back'])->assertOk();
+
+        $crate = (int) DB::table('sale_returns')->where('id', $r)->value('total');
+        $full = (int) DB::table('sales')->where('id', $saleId)->value('total');
+
+        // Put it back the way the old code left it: debt untouched, nothing in the ledger.
+        DB::table('journal_entries')->where('posting_key', "salereturn:{$r}")->delete();
+        DB::table('sales')->where('id', $saleId)->update(['balance_due' => $full, 'payment_status' => 'unpaid']);
+
+        $migration = require base_path('database/migrations/2026_12_23_100001_no_credit_returns_clear_the_debt.php');
+        $migration->up();
+
+        $this->assertSame($full - $crate, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'), 'the returned crate is no longer owed for');
+        $this->assertSame(1, DB::table('journal_entries')->where('posting_key', "salereturn:{$r}")->count(), 'and receivables came down with it');
+
+        // Running it a second time changes nothing.
+        $migration->up();
+        $this->assertSame($full - $crate, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
+        $this->assertSame(1, DB::table('journal_entries')->where('posting_key', "salereturn:{$r}")->count());
+    }
+
     public function test_a_return_comes_first_and_its_credit_note_after(): void
     {
         Sanctum::actingAs($this->owner);
@@ -528,14 +598,15 @@ class VanCorrectionsTest extends TestCase
         $this->assertCount(1, $this->getJson('/api/v1/returns?credit_notes=1')->json('data'));
         $this->postJson("/api/v1/returns/{$r['id']}/credit", [])->assertStatus(422); // only once
 
-        // Another return closed with no credit (swapped like for like): nothing changes but the stock.
+        // Another return closed with no credit note. No document goes to the customer, but the goods are back, so
+        // the sale stops asking to be paid for them and the ledger comes down by the same amount.
         $r2 = $this->postJson("/api/v1/sales/{$saleId}/returns", ['reason' => 'Swapped', 'lines' => [['sale_line_id' => $lineId, 'quantity' => 1]]])->assertCreated()->json('id');
         $this->postJson("/api/v1/returns/{$r2}/credit", ['none' => true])->assertStatus(422);
         $this->postJson("/api/v1/returns/{$r2}/credit", ['none' => true, 'note' => 'Swapped for Fanta'])->assertOk()->assertJsonPath('credit_status', 'none');
-        $this->assertSame(620_000, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
-        $this->assertSame($before - 620_000, $sales());
+        $this->assertSame(0, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
+        $this->assertSame($before - 1_240_000, $sales());
         $statement = $this->getJson("/api/v1/customers/{$customer->id}/statement")->assertOk()->json();
-        $this->assertSame(620_000, $statement['closing']);
+        $this->assertSame(0, $statement['closing'], 'the customer is not left owing for goods that came back');
     }
 
     public function test_more_of_a_product_added_to_a_sale_joins_its_line(): void

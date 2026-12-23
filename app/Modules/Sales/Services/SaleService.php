@@ -99,7 +99,9 @@ class SaleService
             }
 
             $due = $total + $deposit - $paid;
-            $customer = $this->customerFor($data['customer_id'] ?? null, $due, $storeId, (bool) ($opts['skip_credit_limit'] ?? false));
+            // Off the back of a van, a paid-up sale may be to a passer-by with no record of their own.
+            $customer = $this->customerFor($data['customer_id'] ?? null, $due, $storeId,
+                (bool) ($opts['skip_credit_limit'] ?? false), $warehouse->type === 'van');
 
             $sale = Sale::create([
                 'store_id' => $storeId, 'branch_id' => $warehouse->branch_id, 'warehouse_id' => $warehouse->id, 'trip_id' => $trip?->id,
@@ -559,9 +561,21 @@ class SaleService
      * The till used to allow a walk-in with nobody attached, which left those sales out of the customer's history
      * and out of what they are owed or owe. A sale on credit always needed a name; now all of them do.
      */
-    private function customerFor(?int $customerId, int $due, int $storeId, bool $skipLimit = false): ?Customer
+    /**
+     * The customer this sale belongs to.
+     *
+     * Every sale at the counter names a customer. A van salesman cannot always do that: he sells off the back of the
+     * van to whoever flags him down, and making him create a customer record at the roadside stops the sale. So a van
+     * sale that is paid for in full may go without one. Credit still needs a name, van or counter, because an unpaid
+     * balance with nobody attached to it cannot be chased.
+     */
+    private function customerFor(?int $customerId, int $due, int $storeId, bool $skipLimit = false, bool $walkIn = false): ?Customer
     {
         if ($customerId === null) {
+            if ($walkIn && $due === 0) {
+                return null;
+            }
+
             throw ValidationException::withMessages(['customer_id' => $due > 0
                 ? 'Choose a customer to sell on credit, or take the full payment now.'
                 : 'Choose a customer for this sale.']);

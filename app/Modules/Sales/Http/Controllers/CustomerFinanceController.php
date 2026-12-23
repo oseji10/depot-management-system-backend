@@ -77,11 +77,15 @@ class CustomerFinanceController extends Controller
             $events->push(['at' => $p->paid_at, 'type' => 'payment', 'ref' => $p->sale?->number, 'note' => 'Payment ('.$p->method.')', 'debit' => 0, 'credit' => $p->amount, 'sale_id' => $p->sale_id]);
         }
 
-        // Only returns whose credit note was issued change what the customer owes.
-        foreach (SaleReturn::where('customer_id', $id)->where('credit_status', 'issued')->get() as $r) {
+        // Any return that has been decided changes what the customer owes: the goods are back either way, and a
+        // return closed with no credit note takes the debt down just as a credit note does. Only a return still
+        // waiting for that decision is left out, because nothing has been settled on it yet.
+        foreach (SaleReturn::where('customer_id', $id)->whereIn('credit_status', ['issued', 'none'])->get() as $r) {
             $at = $r->credited_at ?? $r->returned_at;
             $ref = $r->credit_number ?? $r->number;
-            $events->push(['at' => $at, 'type' => 'credit_note', 'ref' => $ref, 'note' => "Goods returned ({$r->number})", 'debit' => 0, 'credit' => $r->total, 'sale_id' => $r->sale_id]);
+            $events->push(['at' => $at, 'type' => 'credit_note', 'ref' => $ref,
+                'note' => $r->credit_status === 'none' ? "Goods returned ({$r->number}), no credit note" : "Goods returned ({$r->number})",
+                'debit' => 0, 'credit' => $r->total, 'sale_id' => $r->sale_id]);
 
             if ($r->refunded > 0) {
                 $events->push(['at' => $at, 'type' => 'refund', 'ref' => $ref, 'note' => 'Money handed back ('.$r->refund_method.')', 'debit' => $r->refunded, 'credit' => 0, 'sale_id' => $r->sale_id]);

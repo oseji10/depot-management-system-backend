@@ -136,6 +136,68 @@ class FieldSalesTest extends TestCase
         ], $extra));
     }
 
+    /**
+     * The van sells to whoever flags it down.
+     *
+     * Requiring a customer on every sale was right for the counter but stopped the van: the salesman had to key in a
+     * record for a passer-by at the roadside before he could take their money. A van sale that is paid in full may go
+     * without one. Credit still needs a name, because an unpaid balance with nobody on it cannot be chased.
+     */
+    public function test_a_van_salesman_sells_to_a_walk_in_but_still_needs_a_name_for_credit(): void
+    {
+        [$rep, $van] = $this->rep('musa.walkin@a.test');
+        $this->issue($rep);
+
+        $sale = $this->sellFromVan($rep, $van, 12, [['method' => 'cash', 'amount' => 720_000]], ['customer_id' => null])
+            ->assertCreated()->json();
+        $this->assertNull($sale['customer_id'], 'a paid-up van sale needs no customer');
+
+        // On credit he still has to say who is taking the goods.
+        $this->sellFromVan($rep, $van, 12, [], ['customer_id' => null])->assertStatus(422)
+            ->assertJsonPath('errors.customer_id.0', fn ($m) => str_contains((string) $m, 'sell on credit'));
+
+        // The counter is unchanged: a walk-in there is still refused.
+        Sanctum::actingAs($this->owner);
+        $this->postJson('/api/v1/sales', [
+            'warehouse_id' => $this->w1->id,
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->bottle, 'quantity' => 1]],
+            'payments' => [['method' => 'cash', 'amount' => 60_000]],
+        ])->assertStatus(422)->assertJsonPath('errors.customer_id.0', fn ($m) => str_contains((string) $m, 'Choose a customer'));
+    }
+
+    /**
+     * Two van salesmen on the same depot see the same customers.
+     *
+     * A rep's routes used to narrow his customer list, so the man with a route saw a handful and the man without saw
+     * every customer in the book — and the one with the route could not sell to a customer standing in front of him.
+     * Routes still say who a rep normally calls on; they no longer hide anyone.
+     */
+    public function test_every_van_salesman_sees_the_whole_customer_book(): void
+    {
+        [$routed] = $this->rep('musa.routed@a.test');
+        [$unrouted] = $this->rep('audu.unrouted@a.test');
+
+        Sanctum::actingAs($this->owner);
+        $onRoute = $this->someCustomer();
+        $offRoute = $this->postJson('/api/v1/customers', ['name' => 'Peace Soakf Store', 'phone' => '08030000111', 'address' => 'Jeje road'])
+            ->assertCreated()->json('id');
+
+        $mine = $this->postJson('/api/v1/customer-groups', ['name' => 'Jeje run', 'kind' => 'route'])->assertCreated()->json('id');
+        $his = $this->postJson('/api/v1/customer-groups', ['name' => 'Loko run', 'kind' => 'route'])->assertCreated()->json('id');
+        $this->postJson("/api/v1/customer-groups/{$mine}/members", ['mode' => 'add', 'customer_ids' => [$onRoute]])->assertSuccessful();
+        // The customer the other man calls on. This is the one a routed rep used to lose sight of.
+        $this->postJson("/api/v1/customer-groups/{$his}/members", ['mode' => 'add', 'customer_ids' => [$offRoute]])->assertSuccessful();
+        $this->putJson("/api/v1/reps/{$routed->id}", ['route_ids' => [$mine]])->assertSuccessful();
+        $this->putJson("/api/v1/reps/{$unrouted->id}", ['route_ids' => [$his]])->assertSuccessful();
+
+        foreach ([$routed, $unrouted] as $rep) {
+            Sanctum::actingAs($rep);
+            $seen = collect($this->getJson('/api/v1/customers?per_page=100')->assertOk()->json('data'))->pluck('id');
+            $this->assertContains($onRoute, $seen->all(), "{$rep->name} should see the customer on the route");
+            $this->assertContains($offRoute, $seen->all(), "{$rep->name} should see the customer on the other man's route too");
+        }
+    }
+
     // ---- accounts ----
 
     public function test_creating_a_salesperson_makes_a_login_and_a_van(): void

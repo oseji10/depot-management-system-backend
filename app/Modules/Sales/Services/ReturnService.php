@@ -129,8 +129,24 @@ class ReturnService
                 // The goods came back whether or not anything was credited, so the sale has to say what is still
                 // out there. This was only recorded when a credit note was issued, which left the sale claiming
                 // nothing had been returned while the returns beneath it said otherwise.
+                //
+                // What is still to pay comes down with it. A customer who has handed the goods back is not going to
+                // pay for them, so a sale could show goods kept of 203,000 and a balance of 212,900 at the same time
+                // and the depot would chase the difference.
                 $sale = Sale::lockForUpdate()->find($r->sale_id);
-                $sale?->update(['returned_total' => (int) $sale->returned_total + (int) $r->total]);
+
+                if ($sale) {
+                    $this->posting->uncreditedReturn($r->refresh(), $actor);
+
+                    $off = $sale->status === 'completed' ? min((int) $r->total, (int) $sale->balance_due) : 0;
+                    $due = (int) $sale->balance_due - $off;
+
+                    $sale->update([
+                        'returned_total' => (int) $sale->returned_total + (int) $r->total,
+                        'balance_due' => $due,
+                        'payment_status' => $due === 0 ? 'paid' : ((int) $sale->amount_paid > 0 ? 'partial' : 'unpaid'),
+                    ]);
+                }
 
                 return $r;
             }
