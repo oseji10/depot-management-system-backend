@@ -313,6 +313,13 @@ class VanCorrectionsTest extends TestCase
             'name' => 'Counter machine', 'is_active' => true]);
 
         Sanctum::actingAs($rep);
+        // A machine he was carrying when he made the sale, since handed to somebody else — so it is no longer one
+        // he could pick today, though it is the machine the customer actually paid on.
+        $sinceHandedTo = User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'name' => 'Another driver',
+            'email' => 'another.driver@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+        $his = \App\Modules\Sales\Models\PosTerminal::create(['store_id' => $this->store->id, 'branch_id' => $this->w1->branch_id,
+            'name' => 'Van machine', 'is_active' => true, 'assigned_user_id' => $sinceHandedTo->id]);
+
         $res = $this->postJson('/api/v1/field/sync', ['items' => [
             ['type' => 'sale', 'client_ref' => 'walkin-1', 'data' => [
                 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
@@ -320,6 +327,9 @@ class VanCorrectionsTest extends TestCase
             ['type' => 'sale', 'client_ref' => 'card-1', 'data' => ['customer_id' => $this->someCustomer(),
                 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
                 'payments' => [['method' => 'pos', 'amount' => 620_000]]]],
+            ['type' => 'sale', 'client_ref' => 'card-2', 'data' => ['customer_id' => $this->someCustomer(),
+                'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+                'payments' => [['method' => 'pos', 'amount' => 620_000, 'pos_terminal_id' => $his->id]]]],
         ]])->assertOk()->json('results');
 
         $this->assertSame('created', $res[0]['status'], 'the walk-in sale is recorded');
@@ -330,6 +340,12 @@ class VanCorrectionsTest extends TestCase
         $this->assertNull(DB::table('sales')->where('client_ref', 'walkin-1')->value('customer_id'));
         $this->assertNull(DB::table('sale_payments')->where('sale_id', DB::table('sales')->where('client_ref', 'card-1')->value('id'))->value('pos_terminal_id'),
             'the card payment is kept without a machine rather than losing the sale');
+
+        // The one that named a machine keeps that machine, whoever is carrying it now.
+        $this->assertSame('created', $res[2]['status']);
+        $this->assertSame($his->id, (int) DB::table('sale_payments')
+            ->where('sale_id', DB::table('sales')->where('client_ref', 'card-2')->value('id'))->value('pos_terminal_id'),
+            'the money stays against the machine that took it');
 
         // At the counter nothing changes: whoever is standing there can be asked which machine took it.
         Sanctum::actingAs($this->owner);

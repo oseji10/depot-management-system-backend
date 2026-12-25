@@ -329,8 +329,20 @@ class SaleService
         $usable = PosTerminal::withoutGlobalScopes()->where('store_id', $storeId)->usableAt($branchId, $actor->id);
 
         if ($id = $p['pos_terminal_id'] ?? null) {
-            return (clone $usable)->whereKey($id)->value('id')
-                ?? throw ValidationException::withMessages(['payments' => 'That card terminal is not available for this sale.']);
+            if ($found = (clone $usable)->whereKey($id)->value('id')) {
+                return $found;
+            }
+
+            // A sale coming up from a phone names the machine that actually took the money, days or weeks ago. By
+            // now that machine may have been handed to someone else, moved to another counter or retired, so it is
+            // no longer one this man could choose today — but it is still the machine the customer paid on, and
+            // that is what the books need. The sale keeps it. Only a machine that is not the depot's at all is
+            // dropped, and then the payment is recorded without one rather than the sale being lost.
+            if ($offline) {
+                return PosTerminal::withoutGlobalScopes()->where('store_id', $storeId)->whereKey($id)->value('id');
+            }
+
+            throw ValidationException::withMessages(['payments' => 'That card terminal is not available for this sale.']);
         }
 
         // A van salesman carrying a machine does not choose: it is the one they were handed.
