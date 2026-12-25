@@ -6,8 +6,8 @@ use App\Modules\FieldSales\Models\SyncIssue;
 use App\Modules\FieldSales\Models\Trip;
 use App\Modules\FieldSales\Services\SyncService;
 use App\Modules\FieldSales\Services\TripService;
-use App\Support\Tenancy\AccessScope;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 
 /**
@@ -38,7 +38,7 @@ class PostStrandedSales extends Command
 
     protected $description = 'Post van sales stuck on a phone whose van has since been emptied';
 
-    public function handle(SyncService $sync, TripService $trips, AccessScope $access): int
+    public function handle(SyncService $sync, TripService $trips): int
     {
         $issues = SyncIssue::withoutGlobalScopes()
             ->where('status', 'open')->where('kind', 'sale')
@@ -72,9 +72,26 @@ class PostStrandedSales extends Command
                 continue;
             }
 
-            // The command runs from the terminal, where there is no signed-in user and so no branch in view; the sale
-            // belongs to the van salesman's own branch and is written there.
-            $result = $access->withoutScope(fn () => $sync->retry($issue, false, true));
+            // Nobody is signed in at a terminal, and a sale cannot be written without knowing whose business and
+            // branch it belongs to. It is posted as the van salesman who made it, which is also what keeps it in his
+            // own branch and on his own trip.
+            $rep = \App\Models\User::withoutGlobalScopes()->find($issue->user_id);
+
+            if (! $rep) {
+                $failed++;
+                $this->line("  <fg=red>✗</> {$label}");
+                $this->line('       the van salesman who made it no longer exists');
+
+                continue;
+            }
+
+            Auth::setUser($rep);
+
+            try {
+                $result = $sync->retry($issue, false, true);
+            } finally {
+                Auth::forgetGuards();
+            }
 
             if (($result['status'] ?? '') === 'rejected') {
                 $failed++;

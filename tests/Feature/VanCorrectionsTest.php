@@ -716,6 +716,10 @@ class VanCorrectionsTest extends TestCase
         DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['quantity' => 0]);
         $this->assertSame(0, $this->onHand($van->id), 'the van is empty');
 
+        // From here on nobody is signed in: the command is run at a terminal, which is where it failed before — a
+        // sale cannot be written without knowing whose business and branch it belongs to.
+        app('auth')->forgetGuards();
+
         // Reported, but nothing posted without --post.
         $this->artisan('sales:post-stranded')->assertSuccessful();
         $this->assertDatabaseHas('sync_issues', ['client_ref' => 'stranded-1', 'status' => 'open']);

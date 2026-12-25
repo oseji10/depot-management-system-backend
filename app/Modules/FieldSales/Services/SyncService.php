@@ -143,7 +143,7 @@ class SyncService
             // A real fault (not a business rule) is logged, and its message is shown to the manager instead of a bare 500.
             if (! $this->isRule($e)) {
                 report($e);
-                $issue->update(['error' => 'Server error: '.class_basename($e).': '.mb_substr($e->getMessage(), 0, 400), 'attempts' => $issue->attempts + 1]);
+                $issue->update(['error' => 'Server error: '.class_basename($e).': '.mb_substr($this->describe($e), 0, 400), 'attempts' => $issue->attempts + 1]);
 
                 return ['status' => 'rejected', 'error' => $issue->error];
             }
@@ -290,6 +290,26 @@ class SyncService
     }
 
     /** Services run with the van salesman's permissions (discount rules, branch scope), even when a manager triggers a retry. */
+    /**
+     * What actually went wrong, in words.
+     *
+     * Some failures carry a ready-made response instead of a message — their getMessage() is empty, so the issue
+     * would read "Server error: HttpResponseException:" and say nothing at all. The message inside the response is
+     * the useful part, so it is dug out.
+     */
+    private function describe(Throwable $e): string
+    {
+        if ($e instanceof \Illuminate\Http\Exceptions\HttpResponseException) {
+            $body = json_decode((string) $e->getResponse()->getContent(), true);
+
+            if (is_array($body) && ! empty($body['message'])) {
+                return (string) $body['message'];
+            }
+        }
+
+        return $e->getMessage() !== '' ? $e->getMessage() : 'no message given';
+    }
+
     private function actAs(User $rep): void
     {
         app(\Spatie\Permission\PermissionRegistrar::class)->setPermissionsTeamId($rep->store_id);
