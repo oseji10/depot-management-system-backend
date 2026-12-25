@@ -130,7 +130,7 @@ class SyncService
     }
 
     /** Runs a rejected item again as the van salesman who made it. Used by managers. */
-    public function retry(SyncIssue $issue, bool $reprice = false, bool $allowNegativeStock = false): array
+    public function retry(SyncIssue $issue, bool $reprice = false, bool $stranded = false): array
     {
         $rep = User::findOrFail($issue->user_id);
         $payload = $issue->payload;
@@ -138,7 +138,7 @@ class SyncService
         $customers = [];   // passed by reference below, so it must be a variable, not a literal
 
         try {
-            $result = $this->one($issue->kind, $issue->client_ref, $payload, $rep, $payload['_snapshot_at'] ?? null, $customers, $reprice, $allowNegativeStock);
+            $result = $this->one($issue->kind, $issue->client_ref, $payload, $rep, $payload['_snapshot_at'] ?? null, $customers, $reprice, $stranded);
         } catch (Throwable $e) {
             // A real fault (not a business rule) is logged, and its message is shown to the manager instead of a bare 500.
             if (! $this->isRule($e)) {
@@ -156,11 +156,11 @@ class SyncService
         return $result;
     }
 
-    private function one(string $type, string $ref, array $data, User $rep, ?string $snapshotAt, array &$customers, bool $reprice = false, bool $allowNegativeStock = false): array
+    private function one(string $type, string $ref, array $data, User $rep, ?string $snapshotAt, array &$customers, bool $reprice = false, bool $stranded = false): array
     {
         return match ($type) {
             'customer' => $this->customer($ref, $data, $rep, $customers),
-            'sale' => $this->sale($ref, $data, $rep, $snapshotAt, $customers, $reprice, $allowNegativeStock),
+            'sale' => $this->sale($ref, $data, $rep, $snapshotAt, $customers, $reprice, $stranded),
             'expense' => $this->expense($ref, $data, $rep),
             default => throw ValidationException::withMessages(['type' => "Unknown item type {$type}."]),
         };
@@ -208,7 +208,7 @@ class SyncService
         return ['status' => 'created', 'id' => $customer->id];
     }
 
-    private function sale(string $ref, array $d, User $rep, ?string $snapshotAt, array &$customers, bool $reprice, bool $allowNegativeStock = false): array
+    private function sale(string $ref, array $d, User $rep, ?string $snapshotAt, array &$customers, bool $reprice, bool $stranded = false): array
     {
         $existing = Sale::withoutGlobalScopes()->where('store_id', $rep->store_id)->where('client_ref', $ref)->first();
 
@@ -255,7 +255,9 @@ class SyncService
 
         $sale = $this->sales->create($d, $rep, [
             'offline' => true, 'sold_at' => $d['sold_at'] ?? null, 'snapshot_at' => $snapshotAt, 'reprice' => $reprice,
-            'allow_negative_stock' => $allowNegativeStock,
+            // Stranded: made days ago, on a trip since checked in and a van since emptied. It goes back on that trip
+            // and the van is allowed below zero, so both the money and the missing goods are on the record.
+            'allow_negative_stock' => $stranded, 'allow_closed_trip' => $stranded,
         ]);
 
         $this->resolve($rep, 'sale', $ref, "Recorded as {$sale->number}");

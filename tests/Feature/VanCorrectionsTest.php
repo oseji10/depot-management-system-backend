@@ -685,10 +685,20 @@ class VanCorrectionsTest extends TestCase
 
         Sanctum::actingAs($rep);
         $this->postJson('/api/v1/field/sync', ['items' => [['type' => 'sale', 'client_ref' => 'stranded-1', 'data' => [
-            'customer_id' => $this->someCustomer(), 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
+            'customer_id' => $this->someCustomer(), 'sold_at' => now()->subMinutes(5)->toIso8601String(),
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
             'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]]]])
             ->assertOk()->assertJsonPath('results.0.status', fn ($st) => $st !== 'created');
         $this->assertDatabaseHas('sync_issues', ['client_ref' => 'stranded-1', 'status' => 'open']);
+
+        // Days pass before anyone looks. The trip gets checked in and closed and the van goes back to empty — which
+        // is the state these sales were actually found in: no open trip, no stock, and no way to post. It is set
+        // here directly because check-in refuses while a sale is still stuck, and on the depot's own data it had
+        // already happened.
+        DB::table('trips')->where('id', $trip)->update(['status' => 'closed', 'closed_at' => now(),
+            'cash_expected' => 0, 'cash_handed_in' => 0, 'cash_variance' => 0]);
+        DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['quantity' => 0]);
+        $this->assertSame(0, $this->onHand($van->id), 'the van is empty');
 
         // Reported, but nothing posted without --post.
         $this->artisan('sales:post-stranded')->assertSuccessful();
@@ -702,9 +712,16 @@ class VanCorrectionsTest extends TestCase
         $this->assertNotNull($sale, 'the sale is on the books');
         $this->assertSame(1_240_000, (int) $sale->total);
 
-        // The van is short by the crate it never had, and that is what the office has to settle.
-        $this->assertSame(-12, $this->onHand($van->id), 'the shortfall shows on the van');
-        $this->assertNotNull($trip);
+        // It went back onto the trip it was made on, not onto nothing.
+        $this->assertSame($trip, (int) $sale->trip_id, 'the sale belongs to the trip it was made on');
+
+        // The van is short by the goods that left it, and that is what the office has to settle.
+        $this->assertSame(-24, $this->onHand($van->id), 'the shortfall shows on the van');
+
+        // And the closed trip now says the salesman owes the money he collected and never handed in.
+        $closed = DB::table('trips')->where('id', $trip)->first();
+        $this->assertSame(1_240_000, (int) $closed->cash_expected, 'the trip expects the cash he took');
+        $this->assertSame(-1_240_000, (int) $closed->cash_variance, 'and shows him short by it');
     }
 
     public function test_a_return_comes_first_and_its_credit_note_after(): void

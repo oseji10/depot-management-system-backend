@@ -70,7 +70,7 @@ class SaleService
             // A sale a van salesman forgot to enter can be recorded for him at the depot (opts['as'] = the van salesman): it
             // is his sale on his trip, and money he took counts as his; only who typed it in differs.
             $seller = $opts['as'] ?? $actor;
-            $trip = $this->tripFor($warehouse, $seller);
+            $trip = $this->tripFor($warehouse, $seller, $opts);
             $offline = (bool) ($opts['offline'] ?? false);
 
             // Card payments must say which machine took them; transfers say where the money went.
@@ -405,19 +405,50 @@ class SaleService
     /**
      * Van Salesmen sell from their own van, and only while stock is issued to them. Everyone else sells from
      * ordinary warehouses. Returns the open trip the sale belongs to, if any.
+     *
+     * A sale stranded on a phone is the exception. By the time anyone gets to it the trip it was made on has been
+     * checked in and closed, so there is no open trip to put it on — and the sale belongs to that closed trip
+     * anyway, not to whatever the man is doing this week. It goes back onto the trip that was running when he made
+     * it. That trip's cash expected rises by the amount he took, which is the point: the money was collected and
+     * never handed in, and now the trip says so.
      */
-    private function tripFor(Warehouse $warehouse, User $actor): ?Trip
+    private function tripFor(Warehouse $warehouse, User $actor, array $opts = []): ?Trip
     {
         if ($warehouse->isVan()) {
             abort_unless($warehouse->assigned_user_id === $actor->id, 403, 'That van belongs to another van salesman.');
 
-            return Trip::withoutGlobalScopes()->where('van_warehouse_id', $warehouse->id)->where('status', 'open')->first()
-                ?? abort(422, 'No stock has been issued to you yet. Ask the warehouse to issue your load first.');
+            $open = Trip::withoutGlobalScopes()->where('van_warehouse_id', $warehouse->id)->where('status', 'open')->first();
+
+            if ($open || ! ($opts['allow_closed_trip'] ?? false)) {
+                return $open ?? abort(422, 'No stock has been issued to you yet. Ask the warehouse to issue your load first.');
+            }
+
+            return $this->tripAround($warehouse, $opts['sold_at'] ?? null)
+                ?? abort(422, 'This van salesman has never had a trip on this van, so there is nothing to put the sale on.');
         }
 
         abort_if(Warehouse::vanOf($actor->id) !== null, 403, 'You sell from your van, not from a warehouse.');
 
         return null;
+    }
+
+    /** The trip this van was running at the given moment, or its most recent one if nothing covers that time. */
+    private function tripAround(Warehouse $warehouse, ?string $soldAt): ?Trip
+    {
+        $trips = Trip::withoutGlobalScopes()->where('van_warehouse_id', $warehouse->id)->orderByDesc('opened_at');
+
+        if ($soldAt) {
+            $at = Carbon::parse($soldAt);
+
+            $covering = (clone $trips)->where('opened_at', '<=', $at)
+                ->where(fn ($q) => $q->whereNull('closed_at')->orWhere('closed_at', '>=', $at))->first();
+
+            if ($covering) {
+                return $covering;
+            }
+        }
+
+        return $trips->first();
     }
 
     /**

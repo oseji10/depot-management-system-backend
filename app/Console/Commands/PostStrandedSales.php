@@ -3,7 +3,9 @@
 namespace App\Console\Commands;
 
 use App\Modules\FieldSales\Models\SyncIssue;
+use App\Modules\FieldSales\Models\Trip;
 use App\Modules\FieldSales\Services\SyncService;
+use App\Modules\FieldSales\Services\TripService;
 use App\Support\Tenancy\AccessScope;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\DB;
@@ -36,7 +38,7 @@ class PostStrandedSales extends Command
 
     protected $description = 'Post van sales stuck on a phone whose van has since been emptied';
 
-    public function handle(SyncService $sync, AccessScope $access): int
+    public function handle(SyncService $sync, TripService $trips, AccessScope $access): int
     {
         $issues = SyncIssue::withoutGlobalScopes()
             ->where('status', 'open')->where('kind', 'sale')
@@ -56,6 +58,7 @@ class PostStrandedSales extends Command
 
         $done = 0;
         $failed = 0;
+        $touched = [];
 
         foreach ($issues as $issue) {
             $who = DB::table('users')->where('id', $issue->user_id)->value('name') ?? "user {$issue->user_id}";
@@ -83,6 +86,10 @@ class PostStrandedSales extends Command
 
             $done++;
             $this->line("  <fg=green>✓</> {$label}  →  ".($result['number'] ?? $result['status'] ?? 'done'));
+
+            if ($tripId = DB::table('sales')->where('id', $result['id'] ?? 0)->value('trip_id')) {
+                $touched[(int) $tripId] = true;
+            }
         }
 
         $this->newLine();
@@ -94,9 +101,49 @@ class PostStrandedSales extends Command
         }
 
         $this->info("Posted {$done}.".($failed ? "  Still refused: {$failed}." : ''));
+
+        $this->restate($trips, array_keys($touched));
+
         $this->line('Vans that went below zero show the shortfall on their stock; settle it against the trip.');
 
         return $failed ? self::FAILURE : self::SUCCESS;
+    }
+
+    /**
+     * Puts the trips these sales landed on back in step with them.
+     *
+     * A trip's expected cash is worked out live while it is open and frozen the moment it is checked in. A sale
+     * posted onto a trip that closed days ago would otherwise leave that trip still claiming the figure it was
+     * closed on, so the money the salesman collected and never handed in would not show against him anywhere.
+     *
+     * @param  list<int>  $tripIds
+     */
+    private function restate(TripService $trips, array $tripIds): void
+    {
+        if (! $tripIds) {
+            return;
+        }
+
+        $this->newLine();
+        $this->line('Trips restated:');
+
+        foreach (Trip::withoutGlobalScopes()->whereIn('id', $tripIds)->get() as $trip) {
+            $was = (int) $trip->cash_expected;
+            $now = $trips->cashExpected($trip);
+
+            if ($was === $now) {
+                $this->line("  {$trip->number}  unchanged at ₦".number_format($was / 100, 2)
+                    .'  (the sale was booked outside this trip\'s dates — check it by hand)');
+
+                continue;
+            }
+
+            $trip->update(['cash_expected' => $now, 'cash_variance' => (int) $trip->cash_handed_in - $now]);
+
+            $this->line(sprintf('  %s  expected ₦%s → ₦%s, handed in ₦%s, short ₦%s',
+                $trip->number, number_format($was / 100, 2), number_format($now / 100, 2),
+                number_format((int) $trip->cash_handed_in / 100, 2), number_format(($now - (int) $trip->cash_handed_in) / 100, 2)));
+        }
     }
 
     /** The sale's value as the phone recorded it, so the list can be checked against the phone before posting. */
