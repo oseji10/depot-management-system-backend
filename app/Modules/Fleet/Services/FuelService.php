@@ -79,16 +79,24 @@ class FuelService
 
             $van = $driver ? Warehouse::vanOf($driver->id) : null;
             $trip = $van ? Trip::withoutGlobalScopes()->where('van_warehouse_id', $van->id)->where('status', 'open')->first() : null;
-            // The voucher belongs to the branch being worked in. Only when the whole business is in view does it
-            // follow the person it is for, so a voucher raised under one branch is never written into another.
-            $branchId = $this->access->branchId()
-                ?? $van?->branch_id ?? $driver?->branch_id ?? $actor->branch_id
-                ?? Warehouse::withoutGlobalScopes()->where('store_id', $station->store_id)->value('branch_id');
+            // The voucher belongs to the branch of the person it is for, so the cashier who will hand over the fuel
+            // can see it. Someone tied to one branch can only raise vouchers inside it, so theirs stays put; but the
+            // owner, who works across the whole business, was stamping every voucher with whichever branch he
+            // happened to be looking at — a voucher for a driver at Jeje landed under Loko and the Jeje cashier
+            // never saw it.
+            $branchId = $this->access->isBranchLocked()
+                ? $this->access->branchId()
+                : ($van?->branch_id ?? $driver?->branch_id ?? $this->access->branchId() ?? $actor->branch_id);
+
+            $branchId ??= Warehouse::withoutGlobalScopes()->where('store_id', $station->store_id)->value('branch_id');
 
             // A registered vehicle wins over free text, and the voucher follows the trip's vehicle when none is named.
             $registered = $vehicleId ? \App\Modules\Fleet\Models\Vehicle::find($vehicleId) : ($trip?->vehicle_id ? \App\Modules\Fleet\Models\Vehicle::find($trip->vehicle_id) : null);
 
-            $voucher = FuelVoucher::create([
+            // The branch above is the deliberate one, so the cross-branch guard is stood down for this write alone:
+            // the owner raising a voucher for Jeje while Loko is on his screen is the whole point of it, and the
+            // guard exists to stop a branch-tied user straying, not to stop this.
+            $voucher = $this->access->withoutScope(fn () => FuelVoucher::create([
                 'store_id' => $station->store_id, 'branch_id' => $branchId, 'fuel_station_id' => $station->id, 'driver_id' => $driver?->id,
                 ...(\Illuminate\Support\Facades\Schema::hasColumn('fuel_vouchers', 'recipient_type') ? [
                     'recipient_type' => $recipient['recipient_type'] ?? ($van ? 'van_salesman' : 'user'),
@@ -97,7 +105,7 @@ class FuelService
                 'trip_id' => $trip?->id, 'number' => $this->numbers->next($station->store_id, 'FV'), 'code' => $this->code($station->store_id),
                 'litres' => $litres, 'price_per_litre' => $price, 'amount' => $amount, 'amount_used' => $amount,
                 'vehicle_id' => $registered?->id, 'vehicle' => $registered?->reg_no ?? $vehicle ?? $van?->name, 'status' => 'issued', 'note' => $note, 'issued_by' => $actor->id,
-            ]);
+            ]));
 
             $entry = FuelStationEntry::create([
                 'store_id' => $station->store_id, 'fuel_station_id' => $station->id, 'type' => 'redeemed', 'amount' => -$amount, 'litres' => -$litres,

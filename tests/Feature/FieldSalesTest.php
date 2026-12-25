@@ -195,6 +195,11 @@ class FieldSalesTest extends TestCase
             $seen = collect($this->getJson('/api/v1/customers?per_page=100')->assertOk()->json('data'))->pluck('id');
             $this->assertContains($onRoute, $seen->all(), "{$rep->name} should see the customer on the route");
             $this->assertContains($offRoute, $seen->all(), "{$rep->name} should see the customer on the other man's route too");
+
+            // And the same book goes down to his phone, not just the web screen.
+            $onPhone = collect($this->getJson('/api/v1/field/bootstrap')->assertOk()->json('customers'))->pluck('id');
+            $this->assertContains($onRoute, $onPhone->all(), "{$rep->name}'s phone should carry the customer on the route");
+            $this->assertContains($offRoute, $onPhone->all(), "{$rep->name}'s phone should carry the other man's customer too");
         }
     }
 
@@ -666,7 +671,7 @@ class FieldSalesTest extends TestCase
         $this->assertDatabaseHas('customer_group_members', ['customer_group_id' => $group, 'customer_id' => $id]);
     }
 
-    public function test_a_salesperson_sees_their_routes_customers_and_can_load_the_others(): void
+    public function test_a_salesperson_carries_every_customer_and_can_still_work_a_route(): void
     {
         Sanctum::actingAs($this->owner);
         $ikeja = $this->postJson('/api/v1/customer-groups', ['name' => 'Ikeja route', 'kind' => 'route'])->assertCreated()->json('id');
@@ -680,11 +685,14 @@ class FieldSalesTest extends TestCase
 
         Sanctum::actingAs($rep);
         $boot = $this->getJson('/api/v1/field/bootstrap')->assertOk();
-        $this->assertSame([$a], collect($boot->json('customers'))->pluck('id')->all());
-        $this->assertSame(['Ikeja route'], collect($boot->json('routes'))->pluck('name')->all());
-        $this->assertSame(['Lekki route'], collect($boot->json('other_routes'))->pluck('name')->all());
 
-        // Loading another route brings its customers; "all" brings everyone.
+        // His phone carries every customer, his own round's and the other man's alike: a route says who he normally
+        // calls on, not who he may serve. So there is nothing further left for him to load.
+        $this->assertSame([$a, $b], collect($boot->json('customers'))->pluck('id')->sort()->values()->all());
+        $this->assertSame(['Ikeja route'], collect($boot->json('routes'))->pluck('name')->all());
+        $this->assertSame([], $boot->json('other_routes'));
+
+        // Asking for one round still narrows the list, for working through a day in order.
         $this->assertSame([$b], collect($this->getJson("/api/v1/field/customers?route_id={$lekki}")->assertOk()->json('customers'))->pluck('id')->all());
         $this->assertCount(2, $this->getJson('/api/v1/field/customers?route_id=all')->assertOk()->json('customers'));
 
@@ -869,39 +877,27 @@ class FieldSalesTest extends TestCase
             ->assertJsonPath('message', fn ($m) => str_contains((string) $m, 'already gone onto a van'));
     }
 
-    /** Credit that walks out of the door waits for somebody to agree to it. */
-    public function test_a_credit_sale_waits_for_approval(): void
+    /**
+     * Selling on credit needs nobody's say-so.
+     *
+     * Credit sales used to be held at "awaiting approval" until someone decided on them. The goods had already gone
+     * out by then and nobody was watching the queue, so the flag did nothing but sit on the sale. Selling on credit
+     * is the thing the depot needs to be able to do; the customer's credit limit is what holds it in check.
+     */
+    public function test_a_credit_sale_goes_through_without_waiting_to_be_approved(): void
     {
         [$rep, $van] = $this->rep('credit.driver@a.test');
         $this->issue($rep)->assertCreated();
 
-        // Half paid, so half is owed.
+        // Half paid, so half is owed — and it still goes straight through.
         $sale = $this->sellFromVan($rep, $van, 12, [['method' => 'cash', 'amount' => 360_000]])->assertCreated()->json();
-        $this->assertSame('pending', $sale['approval_status'], 'credit waits to be agreed');
+        $this->assertSame('approved', $sale['approval_status'], 'credit does not wait on anyone');
 
-        // A sale paid in full needs nobody.
         $paid = $this->sellFromVan($rep, $van, 6, [['method' => 'cash', 'amount' => 360_000]])->assertCreated()->json();
         $this->assertSame('approved', $paid['approval_status']);
 
-        // The salesman cannot wave his own credit through.
-        Sanctum::actingAs($rep);
-        $this->postJson("/api/v1/sales/{$sale['id']}/credit-decision", ['decision' => 'approved'])->assertForbidden();
-
-        // Head office can, and it is recorded against them.
+        // Nothing is left sitting in a queue for somebody to clear.
         Sanctum::actingAs($this->owner);
-        $out = $this->postJson("/api/v1/sales/{$sale['id']}/credit-decision", ['decision' => 'approved', 'note' => 'Known customer'])
-            ->assertOk()->json();
-        $this->assertSame('approved', $out['approval_status']);
-        $this->assertSame($this->owner->id, (int) $out['approved_by']);
-
-        // Once decided it is not decided again.
-        $this->postJson("/api/v1/sales/{$sale['id']}/credit-decision", ['decision' => 'rejected'])->assertStatus(422);
-
-        // And the people who sign off can pull up just what is waiting.
-        $waiting = $this->sellFromVan($rep, $van, 6, [])->assertCreated()->json();
-        Sanctum::actingAs($this->owner);
-        $ids = array_column($this->getJson('/api/v1/sales?approval_status=pending')->assertOk()->json('data'), 'id');
-        $this->assertContains($waiting['id'], $ids);
-        $this->assertNotContains($sale['id'], $ids, 'what has been decided is off the list');
+        $this->assertSame([], array_column($this->getJson('/api/v1/sales?approval_status=pending')->assertOk()->json('data'), 'id'));
     }
 }

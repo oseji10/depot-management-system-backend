@@ -32,9 +32,11 @@ class FieldSyncController extends Controller
         // Auto sync first, so the stock this download carries already counts sales that have just gone through.
         $this->sync->retryOpen($user->id, 10);
         $trip = $this->trips->openTripFor($user);
-        // A van salesman with routes downloads only those routes' customers; the rest can be loaded on request (see customers()).
-        $mine = RepRoutes::customerIds($user->id);
-        $customers = Customer::where('is_active', true)->when($mine !== null, fn ($q) => $q->whereIn('id', $mine))->orderBy('name')->limit(3000)->get(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']);
+        // Every van salesman carries the whole customer book. Downloading only his own routes' customers meant two
+        // men on the same depot had different lists, and the one with a route could not sell to a customer standing
+        // in front of him because that customer was on somebody else's round. Routes still say who he normally calls
+        // on — they pick the order of his day, not who he is allowed to serve.
+        $customers = Customer::where('is_active', true)->orderBy('name')->limit(3000)->get(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']);
         $owing = Customer::outstanding($customers->pluck('id')->all());
 
         return response()->json([
@@ -46,11 +48,13 @@ class FieldSyncController extends Controller
             'catalogue' => $this->catalogue->build($van),
             'customers' => $customers->map(fn ($c) => [...$c->only(['id', 'name', 'first_name', 'last_name', 'business_name', 'phone', 'address', 'type', 'credit_limit', 'empties_mode']), 'owing' => (int) ($owing[$c->id] ?? 0)])->values(),
             'routes' => RepRoutes::routesOf($user->id),
-            'other_routes' => $mine === null ? [] : $this->otherRoutes($user->id),
+            // Nothing left to fetch: the whole book already came down above, so there is no "load another round's
+            // customers" left to offer.
+            'other_routes' => [],
             'expense_categories' => ExpenseCategory::where('is_active', true)->orderBy('name')->get(['id', 'name']),
             'can_discount' => $user->can('sales.discount'),
             // Turned-down items that have since gone through (auto sync), so the device stops showing them as turned down.
-            'resolved' => $this->sync->resolvedFor($user->id),
+            'resolved' => $this->sync->resolvedFor($user->id), 'open' => $this->sync->openFor($user->id),
         ]);
     }
 
@@ -103,7 +107,7 @@ class FieldSyncController extends Controller
         // Auto sync: anything of his turned down earlier is tried again now (the cause may have been put right).
         $this->sync->retryOpen($user->id, 10, minAgeSeconds: 30);
 
-        return response()->json(['results' => $results, 'server_time' => now()->toIso8601String(), 'resolved' => $this->sync->resolvedFor($user->id)]);
+        return response()->json(['results' => $results, 'server_time' => now()->toIso8601String(), 'resolved' => $this->sync->resolvedFor($user->id), 'open' => $this->sync->openFor($user->id)]);
     }
 
     /** A heartbeat: lets the depot see the phone is alive and how many items it is still holding. */
@@ -113,7 +117,7 @@ class FieldSyncController extends Controller
         $this->note($request->user()->id, $data['pending']);
         $this->sync->retryOpen($request->user()->id, 10, minAgeSeconds: 30);
 
-        return response()->json(['ok' => true, 'server_time' => now()->toIso8601String(), 'resolved' => $this->sync->resolvedFor($request->user()->id)]);
+        return response()->json(['ok' => true, 'server_time' => now()->toIso8601String(), 'resolved' => $this->sync->resolvedFor($request->user()->id), 'open' => $this->sync->openFor($request->user()->id)]);
     }
 
     private function note(int $userId, int $pending): void

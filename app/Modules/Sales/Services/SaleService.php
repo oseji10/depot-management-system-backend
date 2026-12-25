@@ -71,9 +71,10 @@ class SaleService
             // is his sale on his trip, and money he took counts as his; only who typed it in differs.
             $seller = $opts['as'] ?? $actor;
             $trip = $this->tripFor($warehouse, $seller);
+            $offline = (bool) ($opts['offline'] ?? false);
 
             // Card payments must say which machine took them; transfers say where the money went.
-            $data['payments'] = array_map(fn ($p) => $this->preparePayment($p, $warehouse->branch_id, $seller, $storeId), $data['payments'] ?? []);
+            $data['payments'] = array_map(fn ($p) => $this->preparePayment($p, $warehouse->branch_id, $seller, $storeId, $offline), $data['payments'] ?? []);
 
             $lines = $this->assertMixes($this->priceLines($data['lines'], $actor, $opts), $storeId);
             $soldAt = $this->soldAt($opts, $trip, $storeId);
@@ -110,7 +111,10 @@ class SaleService
                 'payment_status' => $due === 0 ? 'paid' : ($paid === 0 ? 'unpaid' : 'partial'),
                 // Goods that leave with money still owing wait for someone to agree to the credit. The sale is done
                 // and the stock has gone; this is the depot's own sign-off, not a gate at the counter.
-                'approval_status' => $due > 0 ? 'pending' : 'approved',
+                // Credit sales no longer wait on anyone. The approval step put every credit sale in a queue that
+                // nobody was watching, so the goods went out and the sale sat unapproved; selling on credit is the
+                // thing the depot needs to be able to do, and the credit limit is what holds it in check.
+                'approval_status' => 'approved',
                 'sold_at' => $soldAt, 'subtotal' => $subtotal, 'discount_total' => $subtotal - $total, 'total' => $total, 'deposit_total' => $deposit,
                 'amount_paid' => $paid, 'balance_due' => $due, 'created_by' => $seller->id,
                 'note' => $seller->id !== $actor->id ? trim(($data['note'] ?? '').' (Recorded at the depot by '.$actor->name.')') : ($data['note'] ?? null),
@@ -125,6 +129,9 @@ class SaleService
                 $this->bundles->move($warehouse, $line['product_id'], StockStatus::SALEABLE, -$base, 'sale', [
                     'source' => $sale, 'reference' => $sale->number, 'user_id' => $actor->id,
                     'idempotency_key' => "sale:{$sale->id}:{$sale->number}:{$line['product_id']}:{$line['unit_id']}:{$line['index']}",
+                    // Only ever set by the command that posts sales stranded on a phone, where the goods left the van
+                    // days ago and the van has since been checked in empty. The shortfall is meant to show.
+                    ...(($opts['allow_negative_stock'] ?? false) ? ['allow_negative' => true] : []),
                 ], $line['unit_id']);
 
                 $cost = $this->bundles->issue($storeId, $line['product_id'], $base, $line['unit_id']);
@@ -201,7 +208,7 @@ class SaleService
                     throw ValidationException::withMessages(['payments' => 'This sale is to a walk-in customer, so the added items must be paid now. Or change the sale to the customer first.']);
                 }
                 $owing = Customer::outstanding([$customer->id])[$customer->id] ?? 0;
-                if ($owing + $owed > $customer->credit_limit) {
+                if ($customer->credit_limit > 0 && $owing + $owed > $customer->credit_limit) {
                     throw ValidationException::withMessages(['payments' => sprintf('%s owes %s and the credit limit is %s. Take more payment now or raise the limit.',
                         $customer->name, number_format($owing / 100, 2), number_format($customer->credit_limit / 100, 2))]);
                 }
@@ -281,13 +288,13 @@ class SaleService
      *               account from the list). Phones on an older version send no destination; those fall back to the Bank account.
      *  cash      -> nothing extra
      */
-    private function preparePayment(array $p, ?int $branchId, User $actor, int $storeId): array
+    private function preparePayment(array $p, ?int $branchId, User $actor, int $storeId, bool $offline = false): array
     {
         $none = ['pos_terminal_id' => null, 'transfer_to' => null, 'account_id' => null];
         $method = $p['method'] ?? null;
 
         if ($method === 'pos') {
-            return [...$p, ...$none, 'pos_terminal_id' => $this->terminalFor($p, $branchId, $actor, $storeId)];
+            return [...$p, ...$none, 'pos_terminal_id' => $this->terminalFor($p, $branchId, $actor, $storeId, $offline)];
         }
 
         if ($method !== 'transfer' || empty($p['transfer_to'])) {
@@ -295,7 +302,7 @@ class SaleService
         }
 
         if ($p['transfer_to'] === 'pos') {
-            $terminal = $this->terminalFor([...$p, 'method' => 'pos'], $branchId, $actor, $storeId)
+            $terminal = $this->terminalFor([...$p, 'method' => 'pos'], $branchId, $actor, $storeId, $offline)
                 ?? throw ValidationException::withMessages(['payments' => 'No POS terminal is set up to receive transfers. Choose another account.']);
 
             return [...$p, ...$none, 'transfer_to' => 'pos', 'pos_terminal_id' => $terminal,
@@ -313,7 +320,7 @@ class SaleService
      * The card machine behind a card payment. Required whenever the depot has machines set up for this branch and user,
      * so every card payment can be matched to a machine's settlement. Other payment methods carry no machine.
      */
-    private function terminalFor(array $p, ?int $branchId, User $actor, int $storeId): ?int
+    private function terminalFor(array $p, ?int $branchId, User $actor, int $storeId, bool $offline = false): ?int
     {
         if (($p['method'] ?? null) !== 'pos') {
             return null;
@@ -332,6 +339,15 @@ class SaleService
         }
 
         if ($usable->exists()) {
+            // A sale coming up from a phone is one that already happened: the customer paid at the roadside and
+            // drove off. Refusing it because nobody can be asked which machine took the money loses a real sale and
+            // leaves the van salesman holding a receipt the depot has never heard of. It is recorded without a
+            // machine instead, and shows on the day's card takings as needing one. A van salesman who carries his
+            // own machine never reaches this: his is picked above.
+            if ($offline) {
+                return null;
+            }
+
             throw ValidationException::withMessages(['payments' => 'Choose which card terminal took the card payment.']);
         }
 
@@ -588,7 +604,11 @@ class SaleService
         }
 
         // A proforma turned into a sale was already agreed with the customer, so it is not held back by their credit limit.
-        if ($due > 0 && ! $skipLimit) {
+        //
+        // A limit of nothing means nobody has set one, not that the customer may have no credit. Every customer is
+        // created at zero, so the rule read as "no credit for anyone" and the counter was stopped on customers it had
+        // been dealing with for years. A limit holds only once somebody types a figure against the customer.
+        if ($due > 0 && ! $skipLimit && $customer->credit_limit > 0) {
             $owing = Customer::outstanding([$customer->id])[$customer->id] ?? 0;
 
             if ($owing + $due > $customer->credit_limit) {

@@ -295,6 +295,88 @@ class VanCorrectionsTest extends TestCase
         $this->assertSame(1_240_000, $report['money']['cash_expected']);
     }
 
+    /**
+     * Sales that already happened on the road are not turned down for paperwork.
+     *
+     * Two kinds were being refused on sync and left stuck on the phones: a cash sale to a passer-by with nobody to
+     * put it to, and a card sale by a man carrying no machine of his own, where nobody can be asked at midnight
+     * which terminal took the money. Both had already happened — the customer paid and drove off — so both are
+     * recorded. The card one is filed without a machine for the office to match up later.
+     */
+    public function test_a_sale_made_on_the_road_is_not_refused_for_want_of_a_customer_or_a_card_machine(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 4)->assertCreated();
+
+        // A depot machine exists, but it is the till's, not his — so he cannot be the one to choose it.
+        $terminal = \App\Modules\Sales\Models\PosTerminal::create(['store_id' => $this->store->id, 'branch_id' => $this->w1->branch_id,
+            'name' => 'Counter machine', 'is_active' => true]);
+
+        Sanctum::actingAs($rep);
+        $res = $this->postJson('/api/v1/field/sync', ['items' => [
+            ['type' => 'sale', 'client_ref' => 'walkin-1', 'data' => [
+                'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+                'payments' => [['method' => 'cash', 'amount' => 620_000]]]],
+            ['type' => 'sale', 'client_ref' => 'card-1', 'data' => ['customer_id' => $this->someCustomer(),
+                'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+                'payments' => [['method' => 'pos', 'amount' => 620_000]]]],
+        ]])->assertOk()->json('results');
+
+        $this->assertSame('created', $res[0]['status'], 'the walk-in sale is recorded');
+        $this->assertSame('created', $res[1]['status'], 'and so is the card sale');
+        $this->assertDatabaseMissing('sync_issues', ['client_ref' => 'walkin-1', 'status' => 'open']);
+        $this->assertDatabaseMissing('sync_issues', ['client_ref' => 'card-1', 'status' => 'open']);
+
+        $this->assertNull(DB::table('sales')->where('client_ref', 'walkin-1')->value('customer_id'));
+        $this->assertNull(DB::table('sale_payments')->where('sale_id', DB::table('sales')->where('client_ref', 'card-1')->value('id'))->value('pos_terminal_id'),
+            'the card payment is kept without a machine rather than losing the sale');
+
+        // At the counter nothing changes: whoever is standing there can be asked which machine took it.
+        Sanctum::actingAs($this->owner);
+        $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id, 'customer_id' => $this->someCustomer(),
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 1]],
+            'payments' => [['method' => 'pos', 'amount' => 620_000]]])
+            ->assertStatus(422)->assertJsonPath('errors.payments.0', fn ($m) => str_contains((string) $m, 'which card terminal'));
+        $this->assertNotNull($terminal->id);
+    }
+
+    /**
+     * The phone and the office give the same reason for the same sale.
+     *
+     * Each retry rewrites the reason held against an issue, so the office would be reading the latest one while the
+     * phone still showed the one it was handed at the first attempt. The salesman was then chasing a customer record
+     * while the office was looking at his stock. The phone takes the current reason on every check-in.
+     */
+    public function test_a_turned_down_sale_reads_the_same_on_the_phone_and_in_the_office(): void
+    {
+        [$rep] = $this->rep();
+        $tripId = $this->issue($rep, 1)->assertCreated()->json('trip.id');   // 1 crate on the van
+
+        Sanctum::actingAs($rep);
+        $this->postJson('/api/v1/field/sync', ['items' => [['type' => 'sale', 'client_ref' => 'two-tales', 'data' => [
+            'customer_id' => $this->someCustomer(), 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
+            'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]]]])
+            ->assertOk()->assertJsonPath('results.0.status', 'rejected');
+
+        $first = DB::table('sync_issues')->where('client_ref', 'two-tales')->value('error');
+
+        // The world moves on while the issue sits there. The product is taken off sale, then the warehouse tops the
+        // van up — which sets the office retrying by itself. Stock is no longer the problem, so the attempt fails
+        // for an entirely different reason, and that is the reason the office now holds.
+        \App\Modules\Catalogue\Models\Product::withoutGlobalScopes()->whereKey($this->coke->id)->update(['is_active' => false]);
+        $this->issue($rep, 2)->assertCreated();
+
+        $office = DB::table('sync_issues')->where('client_ref', 'two-tales')->value('error');
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 'two-tales', 'status' => 'open']);
+        $this->assertNotSame($first, $office, 'the office is now reading a different reason');
+
+        // What the phone is told on its next check-in is that same current reason.
+        Sanctum::actingAs($rep);
+        $open = $this->postJson('/api/v1/field/ping', ['pending' => 0])->assertOk()->json('open');
+        $this->assertSame('two-tales', $open[0]['client_ref']);
+        $this->assertSame($office, $open[0]['error'], 'the phone and the office tell the salesman the same thing');
+    }
+
     public function test_auto_sync_puts_a_turned_down_van_sale_through_once_the_cause_is_fixed(): void
     {
         [$rep, $van] = $this->rep();
@@ -560,6 +642,69 @@ class VanCorrectionsTest extends TestCase
         $migration->up();
         $this->assertSame($full - $crate, (int) DB::table('sales')->where('id', $saleId)->value('balance_due'));
         $this->assertSame(1, DB::table('journal_entries')->where('posting_key', "salereturn:{$r}")->count());
+    }
+
+    /**
+     * A customer with no limit set can be sold to on credit; one with a limit is still held to it.
+     *
+     * Every customer is created at zero, and zero was read as "no credit allowed", so the counter was stopped on
+     * customers the depot had dealt with for years — the warning even said the customer owed nothing. A limit now
+     * holds only once somebody has typed a figure against the customer.
+     */
+    public function test_a_customer_with_no_limit_set_can_buy_on_credit(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $fresh = \App\Modules\Sales\Models\Customer::create(['store_id' => $this->store->id, 'name' => 'Mrs Martha Ibrahim',
+            'phone' => '08031111111', 'credit_limit' => 0, 'is_active' => true]);
+
+        $sale = fn (int $customer, int $crates) => $this->postJson('/api/v1/sales', ['warehouse_id' => $this->w1->id,
+            'customer_id' => $customer, 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => $crates]],
+            'payments' => []]);
+
+        $sale($fresh->id, 2)->assertCreated();
+
+        // Give her a limit and it bites: two crates fit under it, a third does not.
+        $fresh->update(['credit_limit' => 1_900_000]);
+        $sale($fresh->id, 1)->assertCreated();
+        $sale($fresh->id, 1)->assertStatus(422)
+            ->assertJsonPath('errors.customer_id.0', fn ($m) => str_contains((string) $m, 'credit limit is'));
+    }
+
+    /**
+     * The command that rescues sales stranded on a phone.
+     *
+     * A sale made on the road with no signal waits on the phone. If the trip is checked in before it gets through,
+     * the van is empty and the sale can never post: the stock it needs is gone, though the goods went with the
+     * customer days ago. The command puts it through and lets the van go below zero, so the shortfall is on the
+     * record for the office to settle rather than the sale being lost.
+     */
+    public function test_a_sale_stranded_on_a_phone_is_posted_by_the_command(): void
+    {
+        [$rep, $van] = $this->rep();
+        $trip = $this->issue($rep, 1)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($rep);
+        $this->postJson('/api/v1/field/sync', ['items' => [['type' => 'sale', 'client_ref' => 'stranded-1', 'data' => [
+            'customer_id' => $this->someCustomer(), 'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 2]],
+            'payments' => [['method' => 'cash', 'amount' => 1_240_000]]]]]])
+            ->assertOk()->assertJsonPath('results.0.status', fn ($st) => $st !== 'created');
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 'stranded-1', 'status' => 'open']);
+
+        // Reported, but nothing posted without --post.
+        $this->artisan('sales:post-stranded')->assertSuccessful();
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 'stranded-1', 'status' => 'open']);
+        $this->assertDatabaseMissing('sales', ['client_ref' => 'stranded-1']);
+
+        $this->artisan('sales:post-stranded --post')->assertSuccessful();
+
+        $this->assertDatabaseHas('sync_issues', ['client_ref' => 'stranded-1', 'status' => 'resolved']);
+        $sale = DB::table('sales')->where('client_ref', 'stranded-1')->first();
+        $this->assertNotNull($sale, 'the sale is on the books');
+        $this->assertSame(1_240_000, (int) $sale->total);
+
+        // The van is short by the crate it never had, and that is what the office has to settle.
+        $this->assertSame(-12, $this->onHand($van->id), 'the shortfall shows on the van');
+        $this->assertNotNull($trip);
     }
 
     public function test_a_return_comes_first_and_its_credit_note_after(): void

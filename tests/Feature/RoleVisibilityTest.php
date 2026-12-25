@@ -34,6 +34,46 @@ class RoleVisibilityTest extends TestCase
             'is_active' => true, 'created_at' => now(), 'updated_at' => now()]);
     }
 
+    /**
+     * A fuel voucher belongs to the branch of the person it is for.
+     *
+     * The owner works across the whole business with one branch or another showing on screen, and the voucher was
+     * taking that branch rather than the driver's. A voucher raised for a driver at Jeje landed under Loko, and the
+     * Jeje cashier — who is the one who has to hand over the fuel — never saw it.
+     */
+    public function test_a_voucher_the_owner_raises_for_jeje_is_seen_by_the_jeje_cashier(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $station = $this->postJson('/api/v1/fuel-stations', ['name' => 'Total', 'price_per_litre' => 90000])->assertCreated()->json('id');
+        $this->postJson("/api/v1/fuel-stations/{$station}/top-up", ['amount' => 9_000_000, 'litres' => 100, 'method' => 'cash'])->assertSuccessful();
+
+        // A driver who belongs to Jeje.
+        $driver = User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $this->b2,
+            'name' => 'Sunday', 'email' => 'sunday@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+
+        // The owner raises it while Loko is the branch on his screen.
+        $voucher = $this->withHeader('X-Branch-Id', (string) $this->b1)
+            ->postJson('/api/v1/fuel-vouchers', ['fuel_station_id' => $station, 'recipient_type' => 'user', 'driver_id' => $driver->id, 'litres' => 5])
+            ->assertCreated()->json('id');
+
+        $this->assertSame($this->b2, (int) DB::table('fuel_vouchers')->where('id', $voucher)->value('branch_id'),
+            "the voucher belongs to the driver's branch, not the one the owner was looking at");
+
+        // The manager at Jeje can see it; the one at Loko has no business with it.
+        $cashier = fn (int $branch, string $email) => tap(User::withoutGlobalScopes()->create(['store_id' => $this->store->id,
+            'branch_id' => $branch, 'name' => 'Cashier', 'email' => $email, 'password' => bcrypt('password123'), 'is_active' => true]),
+            function ($u) {
+                setPermissionsTeamId($this->store->id);
+                $u->assignRole('Depot Manager');
+            });
+
+        Sanctum::actingAs($cashier($this->b2, 'jeje.cash@a.test')->refresh());
+        $this->assertContains($voucher, collect($this->getJson('/api/v1/fuel-vouchers')->assertOk()->json('data'))->pluck('id')->all());
+
+        Sanctum::actingAs($cashier($this->b1, 'loko.cash@a.test')->refresh());
+        $this->assertNotContains($voucher, collect($this->getJson('/api/v1/fuel-vouchers')->assertOk()->json('data'))->pluck('id')->all());
+    }
+
     /** An accountant tied to one branch still has to see a payroll run that covers every branch: it pays their staff. */
     public function test_a_branch_accountant_sees_a_payroll_run_for_all_branches(): void
     {

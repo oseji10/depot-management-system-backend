@@ -97,6 +97,24 @@ class SyncService
     }
 
     /**
+     * What is still turned down for this van salesman, and why, as the office sees it now.
+     *
+     * Every retry rewrites an issue's reason, so after a few hours the office is reading one thing ("not enough
+     * saleable stock in his van") while the phone still shows whatever it was told the first time ("choose a
+     * customer for this sale"). The same sale with two different stories sends the salesman and the office looking
+     * in different places. The phone takes the reason from here on each check-in, so both read the same.
+     *
+     * @return list<array{client_ref:string, kind:string, error:?string, attempts:int}>
+     */
+    public function openFor(int $userId): array
+    {
+        return SyncIssue::withoutGlobalScopes()->where('user_id', $userId)->where('status', 'open')
+            ->orderBy('id')->get(['kind', 'client_ref', 'error', 'attempts'])
+            ->map(fn ($i) => ['client_ref' => $i->client_ref, 'kind' => $i->kind, 'error' => $i->error, 'attempts' => (int) $i->attempts])
+            ->values()->all();
+    }
+
+    /**
      * Items of this van salesman that were turned down but have since gone through, so his device can stop showing them
      * as turned down (and stop holding their stock).
      *
@@ -112,7 +130,7 @@ class SyncService
     }
 
     /** Runs a rejected item again as the van salesman who made it. Used by managers. */
-    public function retry(SyncIssue $issue, bool $reprice = false): array
+    public function retry(SyncIssue $issue, bool $reprice = false, bool $allowNegativeStock = false): array
     {
         $rep = User::findOrFail($issue->user_id);
         $payload = $issue->payload;
@@ -120,7 +138,7 @@ class SyncService
         $customers = [];   // passed by reference below, so it must be a variable, not a literal
 
         try {
-            $result = $this->one($issue->kind, $issue->client_ref, $payload, $rep, $payload['_snapshot_at'] ?? null, $customers, $reprice);
+            $result = $this->one($issue->kind, $issue->client_ref, $payload, $rep, $payload['_snapshot_at'] ?? null, $customers, $reprice, $allowNegativeStock);
         } catch (Throwable $e) {
             // A real fault (not a business rule) is logged, and its message is shown to the manager instead of a bare 500.
             if (! $this->isRule($e)) {
@@ -138,11 +156,11 @@ class SyncService
         return $result;
     }
 
-    private function one(string $type, string $ref, array $data, User $rep, ?string $snapshotAt, array &$customers, bool $reprice = false): array
+    private function one(string $type, string $ref, array $data, User $rep, ?string $snapshotAt, array &$customers, bool $reprice = false, bool $allowNegativeStock = false): array
     {
         return match ($type) {
             'customer' => $this->customer($ref, $data, $rep, $customers),
-            'sale' => $this->sale($ref, $data, $rep, $snapshotAt, $customers, $reprice),
+            'sale' => $this->sale($ref, $data, $rep, $snapshotAt, $customers, $reprice, $allowNegativeStock),
             'expense' => $this->expense($ref, $data, $rep),
             default => throw ValidationException::withMessages(['type' => "Unknown item type {$type}."]),
         };
@@ -190,7 +208,7 @@ class SyncService
         return ['status' => 'created', 'id' => $customer->id];
     }
 
-    private function sale(string $ref, array $d, User $rep, ?string $snapshotAt, array &$customers, bool $reprice): array
+    private function sale(string $ref, array $d, User $rep, ?string $snapshotAt, array &$customers, bool $reprice, bool $allowNegativeStock = false): array
     {
         $existing = Sale::withoutGlobalScopes()->where('store_id', $rep->store_id)->where('client_ref', $ref)->first();
 
@@ -237,6 +255,7 @@ class SyncService
 
         $sale = $this->sales->create($d, $rep, [
             'offline' => true, 'sold_at' => $d['sold_at'] ?? null, 'snapshot_at' => $snapshotAt, 'reprice' => $reprice,
+            'allow_negative_stock' => $allowNegativeStock,
         ]);
 
         $this->resolve($rep, 'sale', $ref, "Recorded as {$sale->number}");
