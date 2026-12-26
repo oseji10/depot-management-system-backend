@@ -778,6 +778,34 @@ class VanCorrectionsTest extends TestCase
             ->assertStatus(422)->assertJsonPath('message', fn ($m) => str_contains((string) $m, 'Not enough'));
     }
 
+    /**
+     * The command that says why a van is short, and which document did it.
+     *
+     * "There is plenty of that product in stock" is about the main warehouse; a van is its own place in the books
+     * and can only be short of what was issued to it. Being told that in the abstract settles nothing, so each
+     * negative balance is walked back through its own movements and the documents behind them are named.
+     */
+    public function test_a_van_that_is_short_can_be_traced_to_the_document_that_did_it(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 1)->assertCreated();
+
+        // A sale takes more than was ever issued — the way the stranded sales did.
+        app(StockService::class)->move($van, $this->coke->id, 'saleable', -36, 'sale',
+            ['allow_negative' => true, 'reference' => 'SAL-000905', 'idempotency_key' => 'traced']);
+
+        $this->artisan('stock:why-negative')
+            ->expectsOutputToContain('short by')
+            ->expectsOutputToContain('SAL-000905')
+            ->expectsOutputToContain('(a van)')
+            ->assertSuccessful();
+
+        // Once it is settled the command says so, rather than listing it for ever.
+        app(StockService::class)->move($van, $this->coke->id, 'saleable', 24, 'adjustment',
+            ['reference' => 'ADJ-1', 'idempotency_key' => 'settled']);
+        $this->artisan('stock:why-negative')->expectsOutputToContain('Nothing is below zero')->assertSuccessful();
+    }
+
     public function test_a_return_comes_first_and_its_credit_note_after(): void
     {
         Sanctum::actingAs($this->owner);
