@@ -83,6 +83,13 @@ class StockAdjustmentController extends Controller
         $warehouse = Warehouse::findOrFail($data['warehouse_id']);
         $this->assertLinesMakeSense($data);
 
+        // The same request arriving twice is the same adjustment, not two of them. A slow line and an impatient
+        // second click were raising two identical write-offs a minute apart, and somebody then had to notice and
+        // reject one — and if they did not, the stock came off twice.
+        if ($again = $this->sameAgain($data, $warehouse, (int) $request->user()->id)) {
+            return response()->json($again->load(self::WITH), 200);
+        }
+
         $adjustment = DB::transaction(function () use ($data, $warehouse, $numbers, $request) {
             $adjustment = StockAdjustment::create([
                 'store_id' => $warehouse->store_id, 'branch_id' => $warehouse->branch_id, 'warehouse_id' => $warehouse->id,
@@ -104,6 +111,37 @@ class StockAdjustmentController extends Controller
         });
 
         return response()->json($adjustment->load(self::WITH), 201);
+    }
+
+    /**
+     * The adjustment this request has already raised, if it is the same one coming round again.
+     *
+     * Same person, same warehouse, same reason and the very same lines, still waiting to be approved and raised
+     * moments ago: that is a resend, not a second decision. Anything that has already been approved or rejected is
+     * left alone, so a genuine repeat of a write-off that was dealt with still goes through as its own document.
+     */
+    private function sameAgain(array $data, Warehouse $warehouse, int $userId): ?StockAdjustment
+    {
+        $shape = fn ($lines) => collect($lines)->map(fn ($l) => implode('|', [
+            (int) $l['product_id'], (string) $l['status'], (string) ($l['to_status'] ?? ''), (int) $l['quantity'],
+            (string) ($l['batch_no'] ?? ''), (string) ($l['expiry_date'] ?? ''), (int) ($l['stock_batch_id'] ?? 0),
+        ]))->sort()->values()->all();
+
+        $mine = $shape($data['lines']);
+
+        return StockAdjustment::with('lines')
+            ->where('warehouse_id', $warehouse->id)
+            ->where('created_by', $userId)
+            ->where('status', 'pending')
+            ->where('kind', $data['kind'])
+            ->where('reason', $data['reason'])
+            ->where('created_at', '>=', now()->subMinutes(2))
+            ->latest('id')->limit(5)->get()
+            ->first(fn (StockAdjustment $a) => $shape($a->lines->map(fn ($l) => [
+                'product_id' => $l->product_id, 'status' => $l->status, 'to_status' => $l->to_status,
+                'quantity' => $l->quantity, 'batch_no' => $l->batch_no,
+                'expiry_date' => $l->expiry_date?->format('Y-m-d'), 'stock_batch_id' => $l->stock_batch_id,
+            ])->all()) === $mine);
     }
 
     /** Posts the ledger movements. All or nothing: if any line lacks stock, nothing is posted. */
