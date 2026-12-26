@@ -744,6 +744,40 @@ class VanCorrectionsTest extends TestCase
         $this->assertSame(-1_240_000, (int) $closed->cash_variance, 'and shows him short by it');
     }
 
+    /**
+     * A van that has gone short can still be loaded.
+     *
+     * Posting the sales stranded on the phones drove two vans below zero, which is exactly what should have happened
+     * — but it then left them unloadable: the check refused any movement that ended below zero, including the
+     * warehouse putting goods in. The storeman could not load the van at all until the shortfall was cleared, with
+     * the lorry waiting. Taking stock out is still refused; putting it in never is.
+     */
+    public function test_stock_can_be_issued_into_a_van_that_is_short(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 2)->assertCreated();
+
+        // Drive it short the way the stranded sales did.
+        app(StockService::class)->move($van, $this->coke->id, 'saleable', -60, 'sale',
+            ['allow_negative' => true, 'idempotency_key' => 'short-van']);
+        $this->assertSame(-36, $this->onHand($van->id), 'the van is short by three crates');
+
+        // The warehouse loads one crate in. The van is still short afterwards — and that is the case that was
+        // refused: the movement ends below zero even though it is putting goods in, not taking any out.
+        Sanctum::actingAs($this->owner);
+        $this->issue($rep, 1)->assertCreated();
+        $this->assertSame(-24, $this->onHand($van->id), 'the crate went in and the van is two short, not three');
+
+        // Loading it the rest of the way is fine too, and now it is back in the black.
+        $this->issue($rep, 3)->assertCreated();
+        $this->assertSame(12, $this->onHand($van->id));
+
+        // Taking out more than is there is still refused.
+        Sanctum::actingAs($rep);
+        $this->sellFromVan($rep, $van, 24, [['method' => 'cash', 'amount' => 1_440_000]])
+            ->assertStatus(422)->assertJsonPath('message', fn ($m) => str_contains((string) $m, 'Not enough'));
+    }
+
     public function test_a_return_comes_first_and_its_credit_note_after(): void
     {
         Sanctum::actingAs($this->owner);

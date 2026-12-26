@@ -69,7 +69,11 @@ class StockService
             $balance = StockBalance::withoutGlobalScopes()->where($keys)->lockForUpdate()->firstOrFail();
             $new = $balance->quantity + $quantity;
 
-            if ($new < 0 && ! ($meta['allow_negative'] ?? false)) {
+            // Only taking stock out can be refused. Putting stock in never can, even where the balance is below zero
+            // and stays there: a van that went short still has to be loadable, and the warehouse is giving it goods,
+            // not taking any. Refusing that left the depot unable to load a van at all until somebody worked out how
+            // to clear the shortfall first, with the lorry waiting at the gate.
+            if ($quantity < 0 && $new < 0 && ! ($meta['allow_negative'] ?? false)) {
                 abort(422, sprintf(
                     'Not enough %s stock for %s in %s: %s available, %s needed.',
                     $status, $product->name, $warehouse->name, \App\Support\Qty::text($product, (int) $balance->quantity), \App\Support\Qty::text($product, -$quantity),

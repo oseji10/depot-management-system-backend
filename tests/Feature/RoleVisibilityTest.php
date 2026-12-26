@@ -74,6 +74,42 @@ class RoleVisibilityTest extends TestCase
         $this->assertNotContains($voucher, collect($this->getJson('/api/v1/fuel-vouchers')->assertOk()->json('data'))->pluck('id')->all());
     }
 
+    /**
+     * Someone ticked for two branches can work in both.
+     *
+     * The cashier at the depot is ticked for Loko and Jeje on the users screen, but could only ever reach Loko: the
+     * switcher never appeared and every figure stayed on her main branch.
+     */
+    public function test_a_cashier_ticked_for_two_branches_can_work_in_either(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $this->postJson('/api/v1/warehouses', ['name' => 'JEJE WH', 'code' => 'JJW', 'branch_id' => $this->b2, 'is_active' => true])
+            ->assertCreated();
+
+        // Ticked for both branches on the users screen, with Loko as her main one.
+        $user = User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $this->b1,
+            'name' => 'Otei Mercy Otei', 'email' => 'mercy@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+        setPermissionsTeamId($this->store->id);
+        $user->assignRole('Sales Cashier');
+        $user->branches()->sync([$this->b1, $this->b2]);
+
+        Sanctum::actingAs($user->refresh());
+
+        // Her session offers both branches, which is what puts the switcher on screen.
+        $me = $this->getJson('/api/v1/auth/me')->assertOk()->json();
+        $this->assertSame([$this->b1, $this->b2], collect($me['branches'])->pluck('id')->map(fn ($v) => (int) $v)->sort()->values()->all(),
+            'both branches she is ticked for come back');
+
+        // And picking the second one actually puts her in it: what she sees is that branch's, not her main one's.
+        $inJeje = collect($this->withHeader('X-Branch-Id', (string) $this->b2)
+            ->getJson('/api/v1/warehouses')->assertOk()->json('data'))->pluck('branch_id')->unique()->values()->all();
+        $this->assertSame([$this->b2], array_map('intval', $inJeje), 'working in Jeje shows Jeje');
+
+        $inLoko = collect($this->withHeader('X-Branch-Id', (string) $this->b1)
+            ->getJson('/api/v1/warehouses')->assertOk()->json('data'))->pluck('branch_id')->unique()->values()->all();
+        $this->assertSame([$this->b1], array_map('intval', $inLoko), 'and switching back shows Loko');
+    }
+
     /** An accountant tied to one branch still has to see a payroll run that covers every branch: it pays their staff. */
     public function test_a_branch_accountant_sees_a_payroll_run_for_all_branches(): void
     {
