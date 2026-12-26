@@ -843,6 +843,50 @@ class VanCorrectionsTest extends TestCase
             'and keeps the time it was made, rather than being dragged forward to the new round');
     }
 
+    /**
+     * Squaring a short van against the warehouse that is holding the same goods on paper.
+     *
+     * The two sides are a matched pair: the van is short by what left it unrecorded, and the warehouse is over by
+     * the same, because the whole load was handed back at check-in including goods already sold. The total across
+     * both is already right, so this is a transfer — the van comes up to zero and the warehouse comes down to what
+     * is really on its floor. Nothing is written off.
+     */
+    public function test_a_short_van_is_squared_against_the_warehouse(): void
+    {
+        [$rep, $van] = $this->rep();
+        $this->issue($rep, 2)->assertCreated();
+
+        $before = $this->onHand($this->w1->id);
+
+        // Goods left the van that were never recorded leaving, the way a stranded sale does.
+        app(StockService::class)->move($van, $this->coke->id, 'saleable', -36, 'sale',
+            ['allow_negative' => true, 'reference' => 'SAL-001228', 'idempotency_key' => 'gone']);
+        $this->assertSame(-12, $this->onHand($van->id));
+
+        // Reported, but nothing moves without --post.
+        $this->artisan('stock:settle-shortfall')->expectsOutputToContain('Nothing moved')->assertSuccessful();
+        $this->assertSame(-12, $this->onHand($van->id));
+        $this->assertSame($before, $this->onHand($this->w1->id));
+
+        $this->artisan('stock:settle-shortfall --post')->assertSuccessful();
+
+        $this->assertSame(0, $this->onHand($van->id), 'the van is square');
+        $this->assertSame($before - 12, $this->onHand($this->w1->id), 'and the warehouse is down by the same');
+
+        // Running it again moves nothing: there is no shortfall left, and the keys would stop a repeat anyway.
+        $this->artisan('stock:settle-shortfall --post')->expectsOutputToContain('Nothing is short')->assertSuccessful();
+        $this->assertSame(0, $this->onHand($van->id));
+        $this->assertSame($before - 12, $this->onHand($this->w1->id));
+
+        // And it refuses where the warehouse cannot cover the shortfall: that means the pair does not match, so the
+        // goods may never have left at all and moving them would bury the real problem.
+        app(StockService::class)->move($van, $this->coke->id, 'saleable', -100_000, 'sale',
+            ['allow_negative' => true, 'reference' => 'SAL-999', 'idempotency_key' => 'absurd']);
+        $this->artisan('stock:settle-shortfall --post')
+            ->expectsOutputToContain('does not show enough')->assertSuccessful();
+        $this->assertSame(-100_000, $this->onHand($van->id), 'left exactly as it was');
+    }
+
     public function test_a_return_comes_first_and_its_credit_note_after(): void
     {
         Sanctum::actingAs($this->owner);
