@@ -806,6 +806,43 @@ class VanCorrectionsTest extends TestCase
         $this->artisan('stock:why-negative')->expectsOutputToContain('Nothing is below zero')->assertSuccessful();
     }
 
+    /**
+     * A sale made after the round was checked in belongs to that round, not to next week's.
+     *
+     * The phone's time often falls just after the trip was closed — the man finishes selling before the paperwork
+     * catches up. There is then no trip covering that moment, and the sale was being put on his newest trip
+     * instead: the cash landed against a day he was nowhere near, and the sale's own date was dragged forward with
+     * it, because a sale is never booked earlier than the trip it sits on.
+     */
+    public function test_a_stranded_sale_goes_on_the_round_it_was_made_on(): void
+    {
+        [$rep, $van] = $this->rep();
+        $old = $this->issue($rep, 2)->assertCreated()->json('trip.id');
+        $soldAt = now()->subDays(3);
+
+        // That round is checked in, and he is out again on a new one days later.
+        DB::table('trips')->where('id', $old)->update(['status' => 'closed', 'opened_at' => $soldAt->copy()->subHour(),
+            'closed_at' => $soldAt->copy()->addMinutes(10), 'cash_expected' => 0, 'cash_handed_in' => 0, 'cash_variance' => 0]);
+        DB::table('stock_balances')->where('warehouse_id', $van->id)->update(['quantity' => 0]);
+        $new = $this->issue($rep, 2)->assertCreated()->json('trip.id');
+        $this->assertNotSame($old, $new);
+
+        // A sale he made half an hour after that old round was closed.
+        Sanctum::actingAs($rep);
+        $this->postJson('/api/v1/field/sync', ['items' => [['type' => 'sale', 'client_ref' => 'late-one', 'data' => [
+            'customer_id' => $this->someCustomer(), 'sold_at' => $soldAt->copy()->addMinutes(40)->toIso8601String(),
+            'lines' => [['product_id' => $this->coke->id, 'unit_id' => $this->crate, 'quantity' => 9]],
+            'payments' => [['method' => 'cash', 'amount' => 5_580_000]]]]]])->assertOk();
+
+        app('auth')->forgetGuards();
+        $this->artisan('sales:post-stranded --post')->assertSuccessful();
+
+        $sale = DB::table('sales')->where('client_ref', 'late-one')->first();
+        $this->assertSame($old, (int) $sale->trip_id, 'it belongs to the round he was out on, not the new one');
+        $this->assertTrue($soldAt->copy()->addMinutes(40)->diffInMinutes($sale->sold_at) < 2,
+            'and keeps the time it was made, rather than being dragged forward to the new round');
+    }
+
     public function test_a_return_comes_first_and_its_credit_note_after(): void
     {
         Sanctum::actingAs($this->owner);

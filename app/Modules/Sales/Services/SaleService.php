@@ -429,14 +429,25 @@ class SaleService
         if ($warehouse->isVan()) {
             abort_unless($warehouse->assigned_user_id === $actor->id, 403, 'That van belongs to another van salesman.');
 
+            // A stranded sale is placed by when it was made, before anything else. The man is usually out again on a
+            // new round by the time anyone posts it, and putting it on that round would charge days-old cash against
+            // today's takings and drag the sale's date forward with it, since a sale is never booked earlier than the
+            // trip it sits on. Only when the phone never said when it was made does it fall back to his open round.
+            if ($opts['allow_closed_trip'] ?? false) {
+                $made = $this->tripAround($warehouse, $opts['sold_at'] ?? null);
+
+                if ($made) {
+                    return $made;
+                }
+            }
+
             $open = Trip::withoutGlobalScopes()->where('van_warehouse_id', $warehouse->id)->where('status', 'open')->first();
 
             if ($open || ! ($opts['allow_closed_trip'] ?? false)) {
                 return $open ?? abort(422, 'No stock has been issued to you yet. Ask the warehouse to issue your load first.');
             }
 
-            return $this->tripAround($warehouse, $opts['sold_at'] ?? null)
-                ?? abort(422, 'This van salesman has never had a trip on this van, so there is nothing to put the sale on.');
+            abort(422, 'This van salesman has never had a trip on this van, so there is nothing to put the sale on.');
         }
 
         abort_if(Warehouse::vanOf($actor->id) !== null, 403, 'You sell from your van, not from a warehouse.');
@@ -457,6 +468,16 @@ class SaleService
 
             if ($covering) {
                 return $covering;
+            }
+
+            // Nothing covers that moment — the sale was made after the trip had been checked in, which is common
+            // enough when a man finishes his round before the paperwork catches up. It belongs to the trip he was
+            // last out on, not to whatever he happens to be doing now: jumping it forward to his newest trip would
+            // charge the cash against a day he was nowhere near, and drag the sale's own date along with it.
+            $before = (clone $trips)->where('opened_at', '<=', $at)->first();
+
+            if ($before) {
+                return $before;
             }
         }
 

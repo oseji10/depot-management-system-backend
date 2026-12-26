@@ -67,6 +67,7 @@ class PostStrandedSales extends Command
 
             if (! $post) {
                 $this->line("  {$label}");
+                $this->line('       made at:    '.($issue->payload['sold_at'] ?? 'the phone did not say — it will go on his latest trip'));
                 $this->line('       held up by: '.$issue->error);
 
                 continue;
@@ -102,10 +103,14 @@ class PostStrandedSales extends Command
             }
 
             $done++;
-            $this->line("  <fg=green>✓</> {$label}  →  ".($result['number'] ?? $result['status'] ?? 'done'));
+            $sale = DB::table('sales')->where('id', $result['id'] ?? 0)->first(['trip_id', 'sold_at']);
+            $trip = $sale?->trip_id ? DB::table('trips')->where('id', $sale->trip_id)->value('number') : null;
 
-            if ($tripId = DB::table('sales')->where('id', $result['id'] ?? 0)->value('trip_id')) {
-                $touched[(int) $tripId] = true;
+            $this->line("  <fg=green>✓</> {$label}  →  ".($result['number'] ?? $result['status'] ?? 'done')
+                .($trip ? "   on {$trip}, booked ".substr((string) $sale->sold_at, 0, 16) : ''));
+
+            if ($sale?->trip_id) {
+                $touched[(int) $sale->trip_id] = true;
             }
         }
 
