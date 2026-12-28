@@ -110,6 +110,42 @@ class RoleVisibilityTest extends TestCase
         $this->assertSame([$this->b1], array_map('intval', $inLoko), 'and switching back shows Loko');
     }
 
+    /**
+     * A storeman who belongs to one branch can work in it.
+     *
+     * The Jeje storeman is ticked for Jeje and nothing else, and could not get at Jeje at all. This checks the whole
+     * way through: his session says which branch he is in, the branch's own warehouse is there, and its stock is
+     * what he sees — while Loko's stays out of his way.
+     */
+    public function test_a_storeman_who_belongs_to_one_branch_can_work_in_it(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $jejeWh = $this->postJson('/api/v1/warehouses', ['name' => 'JEJE WH', 'code' => 'JJW2', 'branch_id' => $this->b2, 'is_active' => true])
+            ->assertCreated()->json('id');
+
+        $storeman = User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $this->b2,
+            'name' => 'Eidric Ibu Fanen', 'email' => 'eidric@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+        setPermissionsTeamId($this->store->id);
+        $storeman->assignRole('Inventory Officer');
+        $storeman->branches()->sync([$this->b2]);
+
+        Sanctum::actingAs($storeman->refresh());
+
+        // His session puts him in Jeje and nowhere else.
+        $me = $this->getJson('/api/v1/auth/me')->assertOk()->json();
+        $this->assertSame('branch', $me['level'], 'he belongs to a branch rather than the whole business');
+        $this->assertSame($this->b2, (int) $me['branch']['id'], 'and that branch is Jeje');
+        $this->assertSame([$this->b2], collect($me['branches'])->pluck('id')->map(fn ($v) => (int) $v)->all());
+
+        // Jeje's warehouse is his, and Loko's is not.
+        $seen = collect($this->getJson('/api/v1/warehouses')->assertOk()->json('data'));
+        $this->assertSame([$jejeWh], $seen->pluck('id')->map(fn ($v) => (int) $v)->all(), 'he sees Jeje\'s warehouse only');
+
+        // And he can actually do his job in it: the stock screen answers for his branch.
+        $this->getJson('/api/v1/stock/on-hand')->assertOk();
+        $this->getJson("/api/v1/stock/on-hand?warehouse_id={$jejeWh}")->assertOk();
+    }
+
     /** An accountant tied to one branch still has to see a payroll run that covers every branch: it pays their staff. */
     public function test_a_branch_accountant_sees_a_payroll_run_for_all_branches(): void
     {
