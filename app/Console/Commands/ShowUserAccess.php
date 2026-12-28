@@ -8,6 +8,7 @@ use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Spatie\Permission\PermissionRegistrar;
 
 /**
  * Says exactly what one login can reach, and why.
@@ -100,7 +101,13 @@ class ShowUserAccess extends Command
             Auth::forgetGuards();
         }
 
+        // Roles are held per business, so the business has to be named before they can be read at all. Without this
+        // every login came back with no roles, which reads as "this person can do nothing" when it only meant the
+        // command was not looking in the right place.
+        app(PermissionRegistrar::class)->setPermissionsTeamId($user->store_id);
+        $roles = $user->roles()->pluck('name');
+
         $this->newLine();
-        $this->line('  Roles:         '.($user->getRoleNames()->implode(', ') ?: 'none'));
+        $this->line('  Roles:         '.($roles->implode(', ') ?: '<fg=red>none — so every screen will refuse them</>'));
     }
 }

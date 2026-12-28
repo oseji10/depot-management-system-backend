@@ -146,6 +146,36 @@ class RoleVisibilityTest extends TestCase
         $this->getJson("/api/v1/stock/on-hand?warehouse_id={$jejeWh}")->assertOk();
     }
 
+    /**
+     * The command that reports what a login can reach tells the truth about their roles.
+     *
+     * Roles are held per business, so the business has to be named before they can be read. Without that every
+     * login came back with no roles at all, which reads as "this person can do nothing" when it only meant the
+     * command was looking in the wrong place — and that is exactly the sort of wrong answer somebody then acts on.
+     */
+    public function test_the_access_report_names_the_branch_and_the_roles(): void
+    {
+        $storeman = User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $this->b2,
+            'name' => 'Eidric Ibu Fanen', 'email' => 'eidric.report@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+        setPermissionsTeamId($this->store->id);
+        $storeman->assignRole('Inventory Officer');
+        $storeman->branches()->sync([$this->b2]);
+
+        // A command run at a terminal starts with no business in mind, which is the state the roles must be read in.
+        app(\Spatie\Permission\PermissionRegistrar::class)->setPermissionsTeamId(null);
+
+        $this->artisan('users:access eidric.report@a.test')
+            ->expectsOutputToContain('Inventory Officer')
+            ->expectsOutputToContain('Eidric Ibu Fanen')
+            ->assertSuccessful();
+
+        // And somebody with no role at all is called out, rather than looking the same as everyone else.
+        User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $this->b1,
+            'name' => 'No Role Person', 'email' => 'norole@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+
+        $this->artisan('users:access norole@a.test')->expectsOutputToContain('none')->assertSuccessful();
+    }
+
     /** An accountant tied to one branch still has to see a payroll run that covers every branch: it pays their staff. */
     public function test_a_branch_accountant_sees_a_payroll_run_for_all_branches(): void
     {
