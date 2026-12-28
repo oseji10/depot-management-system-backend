@@ -176,6 +176,46 @@ class RoleVisibilityTest extends TestCase
         $this->artisan('users:access norole@a.test')->expectsOutputToContain('none')->assertSuccessful();
     }
 
+    /**
+     * Folding a vehicle that was entered twice into the one being kept.
+     *
+     * The same lorry gets added again under a slightly different plate, and by the time anyone notices, vouchers and
+     * trips have been raised against both. The screen refuses to delete it, rightly — deleting it would orphan that
+     * history. So the history moves across first, and then there is nothing holding the spare.
+     */
+    public function test_a_duplicated_vehicle_is_folded_into_the_one_being_kept(): void
+    {
+        Sanctum::actingAs($this->owner);
+        $keep = \App\Modules\Fleet\Models\Vehicle::create(['store_id' => $this->store->id, 'branch_id' => $this->b1,
+            'reg_no' => 'ABJ-777-XY', 'type' => 'van', 'status' => 'active']);
+        $dup = \App\Modules\Fleet\Models\Vehicle::create(['store_id' => $this->store->id, 'branch_id' => $this->b1,
+            'reg_no' => 'ABJ 777 XY', 'type' => 'van', 'status' => 'active']);
+
+        $station = $this->postJson('/api/v1/fuel-stations', ['name' => 'Total', 'price_per_litre' => 90000])->assertCreated()->json('id');
+        $this->postJson("/api/v1/fuel-stations/{$station}/top-up", ['amount' => 9_000_000, 'litres' => 100, 'method' => 'cash'])->assertSuccessful();
+
+        // Fuel drawn against the duplicate, which is what stops it being deleted on screen.
+        $driver = User::withoutGlobalScopes()->create(['store_id' => $this->store->id, 'branch_id' => $this->b1,
+            'name' => 'Torungwa Akpen', 'email' => 'torungwa@a.test', 'password' => bcrypt('password123'), 'is_active' => true]);
+
+        $voucher = $this->postJson('/api/v1/fuel-vouchers', ['fuel_station_id' => $station, 'recipient_type' => 'user',
+            'driver_id' => $driver->id, 'vehicle_id' => $dup->id, 'litres' => 5])->assertCreated()->json('id');
+
+        // Reported, but nothing moves without --post.
+        $this->artisan("vehicles:merge {$keep->id} {$dup->id}")->expectsOutputToContain('Nothing moved')->assertSuccessful();
+        $this->assertSame($dup->id, (int) DB::table('fuel_vouchers')->where('id', $voucher)->value('vehicle_id'));
+
+        $this->artisan("vehicles:merge {$keep->id} {$dup->id} --post")->assertSuccessful();
+
+        // The fuel now sits under the vehicle being kept, and the spare is gone for good.
+        $this->assertSame($keep->id, (int) DB::table('fuel_vouchers')->where('id', $voucher)->value('vehicle_id'),
+            'the history moved rather than being lost');
+        $this->assertSame('ABJ-777-XY', DB::table('fuel_vouchers')->where('id', $voucher)->value('vehicle'),
+            'and the plate the forecourt reads follows it');
+        $this->assertNull(\App\Modules\Fleet\Models\Vehicle::withoutGlobalScopes()->withTrashed()->find($dup->id),
+            'the spare is deleted outright, not left lingering in every list');
+    }
+
     /** An accountant tied to one branch still has to see a payroll run that covers every branch: it pays their staff. */
     public function test_a_branch_accountant_sees_a_payroll_run_for_all_branches(): void
     {
