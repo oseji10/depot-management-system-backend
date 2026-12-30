@@ -325,6 +325,7 @@ Route::prefix('v1')->group(function () {
         Route::get('imprests/open-trips', [ImprestController::class, 'open'])->middleware('can:imprest.view');
         Route::get('imprests/out', [ImprestController::class, 'out'])->middleware('can:imprest.view');
         Route::post('trips/{tripId}/imprest', [ImprestController::class, 'issue'])->middleware('can:imprest.manage');
+        Route::post('trips/{tripId}/imprest/collect', [ImprestController::class, 'collect'])->middleware('can:imprest.manage');
         Route::post('imprests/{id}/void', [ImprestController::class, 'void'])->middleware('can:imprest.manage');
 
         // HR: employees, configurable pay items, payroll runs and staff charges

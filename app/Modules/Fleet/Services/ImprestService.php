@@ -8,6 +8,7 @@ use App\Modules\Accounting\Services\Ledger;
 use App\Modules\Expenses\Models\Expense;
 use App\Modules\FieldSales\Models\Trip;
 use App\Modules\Fleet\Models\Imprest;
+use App\Modules\Fleet\Models\ImprestReturn;
 use App\Modules\Inventory\Services\DocumentNumber;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -71,13 +72,59 @@ class ImprestService
         });
     }
 
-    /** @return array{issued:int, spent:int, balance:int} balance is negative when the driver spent more than they were given */
+    /**
+     * Money the driver was given, what has gone out of it, and what is left in his hands.
+     *
+     * @return array{issued:int, spent:int, returned:int, balance:int} balance is negative when the driver spent more
+     *                                                                 than they were given
+     */
     public function summary(Trip $trip): array
     {
         $issued = (int) Imprest::withoutGlobalScopes()->where('trip_id', $trip->id)->where('status', 'issued')->sum('amount');
         $spent = (int) Expense::withoutGlobalScopes()->where('trip_id', $trip->id)->where('method', 'imprest')->where('status', 'posted')->sum('amount');
+        // Money handed back during the trip is no longer with the driver, so it comes off what he is holding.
+        $returned = (int) ImprestReturn::withoutGlobalScopes()->where('trip_id', $trip->id)->sum('amount');
 
-        return ['issued' => $issued, 'spent' => $spent, 'balance' => $issued - $spent];
+        return ['issued' => $issued, 'spent' => $spent, 'returned' => $returned, 'balance' => $issued - $spent - $returned];
+    }
+
+    /**
+     * Take running money back off a driver without waiting for the trip to close.
+     *
+     * A driver who passes the depot at midday and hands over what he is not going to need should not be carrying it
+     * around until check-in, and the cash should be in the drawer and on the books the moment it is handed over. It
+     * is the same posting check-in makes, so a trip that has already had money back simply has less left to settle.
+     */
+    public function collect(Trip $trip, int $amount, string $method, ?string $note, User $actor): ImprestReturn
+    {
+        return DB::transaction(function () use ($trip, $amount, $method, $note, $actor) {
+            $trip = Trip::lockForUpdate()->findOrFail($trip->id);
+            abort_unless($trip->isOpen(), 422, 'The trip is closed, so its imprest has already been settled.');
+
+            $balance = $this->summary($trip)['balance'];
+
+            if ($balance <= 0) {
+                throw ValidationException::withMessages(['amount' => 'This driver has nothing left to hand back.']);
+            }
+
+            if ($amount > $balance) {
+                throw ValidationException::withMessages(['amount' => 'That is more than the driver is holding.']);
+            }
+
+            $return = ImprestReturn::create([
+                'store_id' => $trip->store_id, 'branch_id' => $trip->branch_id, 'trip_id' => $trip->id, 'driver_id' => $trip->rep_id,
+                'number' => $this->numbers->next($trip->store_id, 'IMR'), 'amount' => $amount, 'method' => $method,
+                'note' => $note, 'received_by' => $actor->id,
+            ]);
+
+            $this->ledger->post($trip->store_id, [
+                'date' => now()->toDateString(), 'memo' => "Imprest {$return->number} taken back, trip {$trip->number}", 'branch_id' => $trip->branch_id,
+                'source' => $return, 'posting_key' => "imprest-taken-back:{$return->id}", 'user_id' => $actor->id,
+                'lines' => [['account' => $method === 'cash' ? 'cash' : 'bank', 'debit' => $amount], ['account' => 'imprest', 'credit' => $amount]],
+            ]);
+
+            return $return;
+        });
     }
 
     /**
@@ -113,7 +160,10 @@ class ImprestService
         }
 
         $trip->update([
-            'imprest_issued' => $s['issued'], 'imprest_spent' => $s['spent'], 'imprest_returned' => $returned,
+            // What the driver handed back over the whole trip: anything taken off him on the road, plus whatever is
+            // left at check-in. The balance above already excludes the earlier hand-backs, so they are added here
+            // rather than counted twice.
+            'imprest_issued' => $s['issued'], 'imprest_spent' => $s['spent'], 'imprest_returned' => $s['returned'] + $returned,
             'imprest_reimbursed' => $reimbursed, 'imprest_unreturned' => max(0, $s['balance'] - $returned),
         ]);
     }

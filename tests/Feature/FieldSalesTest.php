@@ -831,6 +831,65 @@ class FieldSalesTest extends TestCase
         $this->assertCount(0, $out()['data']);
     }
 
+    /**
+     * Taking running money back off a driver before the trip closes.
+     *
+     * Until now check-in was the only moment it could come off him, so a driver who handed back what he did not need
+     * at midday left the office holding cash that was on nobody's books. It is taken back here, and check-in settles
+     * only what is still left.
+     */
+    public function test_running_money_can_be_taken_back_off_a_driver_mid_trip(): void
+    {
+        [$rep, $van] = $this->rep('musa.handsback@a.test');
+        $trip = $this->issue($rep)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($this->owner);
+        $category = DB::table('expense_categories')->where('store_id', $this->store->id)->value('id');
+        $this->postJson("/api/v1/trips/{$trip}/imprest", ['amount' => 2_000_000, 'method' => 'cash'])->assertSuccessful();
+        $this->postJson('/api/v1/expenses', ['category_id' => $category, 'amount' => 500_000, 'method' => 'imprest',
+            'trip_id' => $trip, 'paid_to' => 'Diesel'])->assertCreated();
+
+        $row = fn () => collect($this->getJson('/api/v1/imprests')->assertOk()->json('data'))->firstWhere('trip_id', $trip);
+
+        // 20,000 given, 5,000 spent: he is holding 15,000.
+        $this->assertSame(1_500_000, $row()['balance']);
+        $this->assertSame('holding', $row()['status']);
+        $this->assertTrue($row()['can_collect']);
+
+        // He hands 10,000 back at the depot.
+        $this->postJson("/api/v1/trips/{$trip}/imprest/collect", ['amount' => 1_000_000, 'method' => 'cash', 'note' => 'Handed in at the depot'])
+            ->assertCreated()->assertJsonPath('amount', 1_000_000);
+
+        $after = $row();
+        $this->assertSame(1_000_000, $after['returned']);
+        $this->assertSame(500_000, $after['balance'], 'he is left holding the rest');
+        $this->assertCount(1, $after['hand_backs']);
+        $this->assertSame($this->owner->name, $after['hand_backs'][0]['received_by'], 'who took the money is on the record');
+
+        // He cannot hand back more than he is holding.
+        $this->postJson("/api/v1/trips/{$trip}/imprest/collect", ['amount' => 600_000, 'method' => 'cash'])
+            ->assertUnprocessable()->assertJsonValidationErrors('amount');
+
+        // Check-in settles only what is still with him, and the trip records everything he handed back.
+        $this->postJson("/api/v1/trips/{$trip}/check-in", [
+            'to_warehouse_id' => $this->w1->id, 'close' => true, 'cash_handed_in' => 0, 'imprest_returned' => 500_000,
+        ])->assertOk()->assertJsonPath('trip.status', 'closed');
+
+        $this->assertSame(1_500_000, (int) DB::table('trips')->where('id', $trip)->value('imprest_returned'),
+            'the trip shows both hand-backs, not just the one at check-in');
+        $this->assertSame(0, (int) DB::table('trips')->where('id', $trip)->value('imprest_unreturned'));
+
+        // And the books hold the money, not the driver.
+        $imprest = DB::table('journal_lines')->join('accounts', 'accounts.id', '=', 'journal_lines.account_id')
+            ->where('accounts.role', 'imprest')->selectRaw('SUM(journal_lines.debit) - SUM(journal_lines.credit) as bal')->value('bal');
+        $this->assertSame(0, (int) $imprest, 'nothing is left sitting on the driver imprest account');
+
+        // Nothing is out any more, and a closed trip cannot have money taken off it.
+        $this->assertSame('closed', $row()['status']);
+        $this->assertFalse($row()['can_collect']);
+        $this->postJson("/api/v1/trips/{$trip}/imprest/collect", ['amount' => 100, 'method' => 'cash'])->assertStatus(422);
+    }
+
     public function test_the_office_can_spend_a_drivers_imprest_and_it_shows_under_expenses(): void
     {
         [$rep] = $this->rep('musa.imprest@a.test');

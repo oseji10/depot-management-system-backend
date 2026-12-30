@@ -19,6 +19,10 @@ class Trip extends Model
     protected $fillable = [
         'store_id', 'branch_id', 'number', 'rep_id', 'van_warehouse_id', 'vehicle_id', 'pos_terminal_id', 'status', 'opened_at', 'opened_by',
         'closed_at', 'closed_by', 'cash_expected', 'cash_handed_in', 'cash_variance', 'note', 'close_note',
+        // What the running money came to, written when the trip closes. These were missing, so every one of them was
+        // dropped on the way to the database and a closed trip showed nothing at all about its imprest — including
+        // how much a driver had kept and still owed.
+        'imprest_issued', 'imprest_spent', 'imprest_returned', 'imprest_reimbursed', 'imprest_unreturned',
     ];
 
     protected function casts(): array
@@ -26,6 +30,8 @@ class Trip extends Model
         return [
             'opened_at' => 'datetime', 'closed_at' => 'datetime',
             'cash_expected' => 'integer', 'cash_handed_in' => 'integer', 'cash_variance' => 'integer',
+            'imprest_issued' => 'integer', 'imprest_spent' => 'integer', 'imprest_returned' => 'integer',
+            'imprest_reimbursed' => 'integer', 'imprest_unreturned' => 'integer',
         ];
     }
 
