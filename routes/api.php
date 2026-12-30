@@ -323,6 +323,7 @@ Route::prefix('v1')->group(function () {
         Route::get('field/me', [TripController::class, 'mine']);
         Route::get('imprests', [ImprestController::class, 'index'])->middleware('can:imprest.view');
         Route::get('imprests/open-trips', [ImprestController::class, 'open'])->middleware('can:imprest.view');
+        Route::get('imprests/out', [ImprestController::class, 'out'])->middleware('can:imprest.view');
         Route::post('trips/{tripId}/imprest', [ImprestController::class, 'issue'])->middleware('can:imprest.manage');
         Route::post('imprests/{id}/void', [ImprestController::class, 'void'])->middleware('can:imprest.manage');
 

@@ -28,6 +28,44 @@ class ImprestController extends Controller
     }
 
     /**
+     * Who is holding imprest right now, and who gave it to them.
+     *
+     * This is the breakdown behind the "imprest out with drivers" figure on the reports page, so it counts the same
+     * way: open trips only, and what is left of each driver's float after their posted spending.
+     */
+    public function out(): JsonResponse
+    {
+        $rows = Imprest::where('status', 'issued')
+            ->with(['driver:id,name', 'issuer:id,name', 'trip:id,number,status,opened_at'])
+            ->get()
+            ->filter(fn (Imprest $i) => $i->trip && $i->trip->status === 'open')
+            ->groupBy('trip_id')
+            ->map(function ($group) {
+                $first = $group->first();
+                $s = $this->service->summary($first->trip);
+
+                return [
+                    'trip_id' => $first->trip->id,
+                    'trip' => $first->trip->number,
+                    'opened_at' => $first->trip->opened_at,
+                    'driver' => $first->driver?->name,
+                    // One trip can be topped up more than once, each by whoever was on the desk at the time.
+                    'issued_by' => $group->map(fn (Imprest $i) => $i->issuer?->name)->filter()->unique()->values(),
+                    'advances' => $group->count(),
+                    'last_issued_at' => $group->max('created_at'),
+                    'issued' => $s['issued'],
+                    'spent' => $s['spent'],
+                    'balance' => $s['balance'],
+                ];
+            })
+            ->values()
+            ->sortByDesc('balance')
+            ->values();
+
+        return response()->json(['data' => $rows, 'total' => (int) $rows->sum(fn ($r) => max(0, (int) $r['balance']))]);
+    }
+
+    /**
      * Open trips that have imprest on them, with what is left to spend.
      *
      * This is what the office picks from when entering what a driver spent: the driver's name, the trip, and how

@@ -34,15 +34,16 @@ class DashboardController extends Controller
             'stores' => $request->user()->is_super_admin
                 ? Store::withoutGlobalScope(StoreScope::class)->where('is_active', true)->count()
                 : null,
-            // These four describe the business, not the branch picker above them: head office looking at one branch
-            // was being told the business had one branch and a dozen users, because the counts were narrowed to
-            // whatever was selected. A branch login still sees only its own.
             ...$this->estate($request->user()),
         ]);
     }
 
     /**
-     * How many branches, depot warehouses and people the business has.
+     * How many branches, depot warehouses and people there are.
+     *
+     * These follow the branch picker at the top of the screen, because the screen should not contradict itself: the
+     * header saying there are no warehouses in Jeje while the card underneath says two is worse than either figure
+     * on its own. On "All branches" they cover the whole business; pick one and they are that branch's.
      *
      * Vans are warehouses in the books, so they are counted on their own rather than swelling the warehouse figure:
      * a depot with one store and eight vans has one warehouse, not nine.
@@ -50,19 +51,22 @@ class DashboardController extends Controller
     private function estate(User $actor): array
     {
         $scope = app(\App\Support\Tenancy\AccessScope::class);
-        $whole = ! $scope->isBranchLocked();
+        $picked = $scope->branchId();
+        $whole = $picked === null;
+        $unscoped = fn ($q) => $q->withoutGlobalScope(\App\Support\Tenancy\BranchScope::class);
 
-        $branches = Branch::query()->when($whole, fn ($q) => $q->withoutGlobalScope(\App\Support\Tenancy\BranchScope::class));
         $warehouses = fn (string $type) => Warehouse::query()
-            ->when($whole, fn ($q) => $q->withoutGlobalScope(\App\Support\Tenancy\BranchScope::class))
+            ->when($whole, $unscoped)
             ->where('is_active', true)->where('type', $type)->count();
 
         return [
-            'branches' => $branches->where('is_active', true)->count(),
+            // Counting branches inside one branch would always be one, which says nothing, so with a branch picked
+            // the card names it instead and the front end shows that in place of a number.
+            'branches' => $whole ? Branch::query()->tap($unscoped)->where('is_active', true)->count() : null,
+            'branch' => $whole ? null : Branch::query()->tap($unscoped)->whereKey($picked)->value('name'),
             'warehouses' => $warehouses('standard'),
             'vans' => $warehouses('van'),
-            // visibleToActor narrows to the branch that is selected, which is right for a list of people to manage
-            // but not for "how many people work here", so head office counts the whole business instead.
+            // visibleToActor narrows to the branch that is selected, which is what is wanted once one is picked.
             'users' => ($whole && ($storeId = $scope->storeId()) !== null
                 ? User::query()->where('users.store_id', $storeId)
                 : User::visibleToActor())->where('users.is_active', true)->count(),

@@ -179,6 +179,30 @@ class OverviewController extends Controller
         ];
     }
 
+    /**
+     * Money still in drivers' hands.
+     *
+     * A driver holds the unspent part of their float until the trip closes and they settle up, so only open trips
+     * count, and only what is left after their posted spending. A trip that overspent is not money out, so it adds
+     * nothing rather than a negative.
+     */
+    private function imprestOut(): int
+    {
+        $open = \App\Modules\FieldSales\Models\Trip::where('status', 'open')->pluck('id');
+
+        if ($open->isEmpty()) {
+            return 0;
+        }
+
+        $issued = Imprest::whereIn('trip_id', $open)->where('status', 'issued')
+            ->selectRaw('trip_id, SUM(amount) as total')->groupBy('trip_id')->pluck('total', 'trip_id');
+        $spent = \App\Modules\Expenses\Models\Expense::whereIn('trip_id', $open)
+            ->where('method', 'imprest')->where('status', 'posted')
+            ->selectRaw('trip_id, SUM(amount) as total')->groupBy('trip_id')->pluck('total', 'trip_id');
+
+        return (int) $issued->sum(fn ($total, $tripId) => max(0, (int) $total - (int) ($spent[$tripId] ?? 0)));
+    }
+
     private function fleet(bool $fuel): array
     {
         $today = now()->toDateString();
@@ -189,7 +213,9 @@ class OverviewController extends Controller
             'vehicles' => Vehicle::count(), 'available' => Vehicle::where('status', 'active')->count(), 'in_workshop' => Vehicle::where('status', 'in_workshop')->count(),
             'docs_expired' => VehicleDocument::whereIn('vehicle_id', $ids)->whereNotNull('expires_on')->where('expires_on', '<', $today)->count(),
             'docs_soon' => VehicleDocument::whereIn('vehicle_id', $ids)->whereBetween('expires_on', [$today, $soon])->count(),
-            'imprest_issued' => (int) Imprest::where('status', 'issued')->sum('amount'),
+            // What is actually out with drivers: the float on trips still open, less what has already been spent
+            // out of it. Summing every imprest ever issued only ever grows, so it told you nothing about today.
+            'imprest_issued' => $this->imprestOut(),
             'fuel_vouchers_out' => $fuel ? (int) FuelVoucher::where('status', '!=', 'cancelled')->whereDate('created_at', '>=', now()->startOfMonth())->sum('amount') : null,
         ];
     }

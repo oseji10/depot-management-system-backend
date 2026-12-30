@@ -787,6 +787,50 @@ class FieldSalesTest extends TestCase
             ->firstWhere('id', $expense['id'])['method']);
     }
 
+    /**
+     * The "imprest out with drivers" card, and the breakdown behind it.
+     *
+     * The card used to add up every imprest ever issued, so it only ever grew: a depot that had handed out running
+     * money all year was told that was all still in drivers' pockets, long after every trip had closed and been
+     * settled. It is what is actually out: unspent float on trips still open.
+     */
+    public function test_imprest_out_with_drivers_is_what_is_still_out_and_says_who_has_it(): void
+    {
+        [$rep, $van] = $this->rep('musa.holds@a.test');
+        $trip = $this->issue($rep)->assertCreated()->json('trip.id');
+
+        Sanctum::actingAs($this->owner);
+        $category = DB::table('expense_categories')->where('store_id', $this->store->id)->value('id');
+        $this->postJson("/api/v1/trips/{$trip}/imprest", ['amount' => 2_000_000, 'method' => 'cash'])->assertSuccessful();
+        $this->postJson('/api/v1/expenses', ['category_id' => $category, 'amount' => 600_000, 'method' => 'imprest',
+            'trip_id' => $trip, 'paid_to' => 'Diesel'])->assertCreated();
+
+        $out = fn () => $this->getJson('/api/v1/imprests/out')->assertOk()->json();
+        $range = 'from='.now()->startOfMonth()->toDateString().'&to='.now()->toDateString();
+        $card = fn () => $this->getJson("/api/v1/overview?{$range}")->assertOk()->json('fleet.imprest_issued');
+
+        // 20,000 given, 6,000 spent: 14,000 is still in his hands, and that is what the card shows.
+        $this->assertSame(1_400_000, $card());
+
+        $rows = $out()['data'];
+        $this->assertCount(1, $rows);
+        $this->assertSame($rep->name, $rows[0]['driver'], 'the breakdown names who is holding it');
+        $this->assertSame([$this->owner->name], $rows[0]['issued_by'], 'and who handed it over');
+        $this->assertSame(2_000_000, $rows[0]['issued']);
+        $this->assertSame(600_000, $rows[0]['spent']);
+        $this->assertSame(1_400_000, $rows[0]['balance']);
+
+        // The breakdown adds up to the card, which is the whole point of being able to open it.
+        $this->assertSame($card(), $out()['total']);
+
+        // Once the trip is closed and he has handed the rest back, nothing is out with him any more.
+        $this->postJson("/api/v1/trips/{$trip}/check-in", [
+            'to_warehouse_id' => $this->w1->id, 'close' => true, 'cash_handed_in' => 0, 'imprest_returned' => 1_400_000,
+        ])->assertOk()->assertJsonPath('trip.status', 'closed');
+        $this->assertSame(0, $card(), 'a settled trip is not money out with a driver');
+        $this->assertCount(0, $out()['data']);
+    }
+
     public function test_the_office_can_spend_a_drivers_imprest_and_it_shows_under_expenses(): void
     {
         [$rep] = $this->rep('musa.imprest@a.test');

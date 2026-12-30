@@ -131,4 +131,50 @@ class BranchPickedEverywhereTest extends TestCase
     {
         $this->assertSame(200, $this->asBranch($this->b2)->getJson('/api/v1/accounts')->getStatusCode());
     }
+
+    /**
+     * The cards counting the estate follow the switcher too.
+     *
+     * The depot that reported this had Jeje picked, the header saying there were no warehouses there, and the card
+     * below it saying two: the header was right.
+     */
+    public function test_the_dashboard_cards_count_the_branch_that_is_picked(): void
+    {
+        // Loko came with the business; give Jeje a warehouse and a van of its own, and Loko a second van.
+        $make = fn (int $branch, string $name, string $code, string $type) => Warehouse::withoutGlobalScopes()->create([
+            'store_id' => $this->store->id, 'branch_id' => $branch, 'name' => $name, 'code' => $code, 'type' => $type, 'is_active' => true,
+        ]);
+        $make($this->b2, 'Jeje Store', 'JJWH', 'standard');
+        $make($this->b2, 'Jeje Van 1', 'JJV1', 'van');
+        $make($this->b1, 'Loko Van 1', 'LKV1', 'van');
+
+        // A head-office login that cannot see sales: the dashboard's best-seller query uses GREATEST, which SQLite
+        // does not have, and none of that is what this test is about.
+        app(\Spatie\Permission\PermissionRegistrar::class)->setPermissionsTeamId($this->store->id);
+        $role = \Spatie\Permission\Models\Role::create(['name' => 'Estate Watcher', 'guard_name' => 'web', 'store_id' => $this->store->id]);
+        $role->givePermissionTo(['branches.view', 'warehouses.view', 'users.view']);
+        $watcher = User::create(['store_id' => $this->store->id, 'name' => 'Head Office', 'email' => 'ho@a.test', 'password' => bcrypt('password123')]);
+        $watcher->assignRole($role);
+        Sanctum::actingAs($watcher->refresh());
+
+        $card = fn (int|string $branch) => $this->asBranch($branch)->getJson('/api/v1/dashboard/summary')->assertOk()->json();
+
+        $jeje = $card($this->b2);
+        $this->assertSame(1, $jeje['warehouses'], 'Jeje has one warehouse of its own');
+        $this->assertSame(1, $jeje['vans'], 'Jeje has one van');
+        $this->assertSame('Jeje', $jeje['branch'], 'the card names the branch being looked at');
+        $this->assertNull($jeje['branches'], 'counting branches inside one branch says nothing, so there is no number');
+
+        $first = $card($this->b1);
+        $this->assertSame(1, $first['warehouses']);
+        $this->assertSame(1, $first['vans']);
+        $this->assertSame(DB::table('branches')->where('id', $this->b1)->value('name'), $first['branch']);
+
+        // On "All branches" they go back to covering the whole business.
+        $all = $card('');
+        $this->assertSame(2, $all['warehouses'], 'both branches\' warehouses');
+        $this->assertSame(2, $all['vans']);
+        $this->assertSame(2, $all['branches']);
+        $this->assertNull($all['branch']);
+    }
 }
