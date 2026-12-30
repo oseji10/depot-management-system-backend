@@ -165,6 +165,9 @@ class ProformaController extends Controller
         $sale = $sales->create([
             'warehouse_id' => $data['warehouse_id'], 'customer_id' => $proforma->customer_id, 'channel' => 'counter',
             'note' => 'From proforma '.$proforma->number, 'lines' => $lines, 'payments' => $data['payments'] ?? [],
+            // What was taken off the whole quote comes across with it. Without this the customer accepted one figure
+            // and was charged another, because only the lines were carried over.
+            'discount' => (int) $proforma->discount,
         ], $request->user(), ['honour_quote' => true, 'skip_credit_limit' => true]);
 
         $proforma->update(['status' => 'converted', 'converted_sale_id' => $sale->id]);

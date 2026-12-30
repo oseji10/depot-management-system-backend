@@ -79,7 +79,14 @@ class SaleService
             $lines = $this->assertMixes($this->priceLines($data['lines'], $actor, $opts), $storeId);
             $soldAt = $this->soldAt($opts, $trip, $storeId);
             $subtotal = array_sum(array_column($lines, 'list_total'));
-            $total = array_sum(array_column($lines, 'line_total'));
+            $charged = array_sum(array_column($lines, 'line_total'));
+
+            // A discount can be given two ways, and they add up. Taking it off a product changes what that line
+            // costs; taking it off the purchase is one amount off the bill, the way a depot settles a round figure
+            // with a regular. The bill is what posts to the ledger, so the whole-purchase amount comes off here and
+            // the two together are what the receipt shows as the discount.
+            $offPurchase = $this->discountOffPurchase($data, $charged, $actor, $opts);
+            $total = $charged - $offPurchase;
             $paid = array_sum(array_column($data['payments'] ?? [], 'amount'));
 
             if ($total <= 0) {
@@ -537,6 +544,33 @@ class SaleService
      * Resolves each line to a price in kobo. The list price is the effective price for that unit today;
      * a lower price is a discount and needs permission. A higher price is not allowed (except a proforma being converted).
      */
+    /**
+     * How much comes off the whole purchase.
+     *
+     * The same rules a quote already follows: it is an amount in kobo, it cannot be worth more than the goods, and
+     * it needs the same permission as selling a single product below its list price. A quote the customer accepted
+     * carries its own discount, which was authorised when the quote was made, so it is honoured here rather than
+     * asked for again.
+     */
+    private function discountOffPurchase(array $data, int $charged, User $actor, array $opts = []): int
+    {
+        $off = (int) ($data['discount'] ?? 0);
+
+        if ($off <= 0) {
+            return 0;
+        }
+
+        if ($off > $charged) {
+            throw ValidationException::withMessages(['discount' => 'The discount cannot be more than the goods.']);
+        }
+
+        if (! ($opts['honour_quote'] ?? false) && ! $actor->can('sales.discount')) {
+            throw ValidationException::withMessages(['discount' => 'You do not have permission to give a discount.']);
+        }
+
+        return $off;
+    }
+
     private function priceLines(array $input, User $actor, array $opts = []): array
     {
         $products = Product::where('is_active', true)->whereIn('id', array_column($input, 'product_id'))->get()->keyBy('id');

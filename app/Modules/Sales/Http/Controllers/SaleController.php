@@ -170,6 +170,8 @@ class SaleController extends Controller
             'lines.*.quantity' => ['required', 'integer', 'min:1', 'max:100000'],
             'lines.*.unit_price' => ['nullable', 'integer', 'min:0', 'max:100000000000'],
             'lines.*.mix_layout_id' => ['nullable', 'integer', 'required_with:lines.*.mix_group'], 'lines.*.mix_group' => ['nullable', 'string', 'max:20'],
+            // Kobo off the whole purchase, on top of anything taken off a single product.
+            'discount' => ['nullable', 'integer', 'min:0', 'max:100000000000'],
             'payments' => ['sometimes', 'array', 'max:5'],
             'empties_returned' => ['sometimes', 'array', 'max:20'],
             'empties_returned.*.container_type_id' => ['required', 'integer'],
