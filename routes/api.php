@@ -51,6 +51,8 @@ use App\Modules\Organization\Http\Controllers\RoleController;
 use App\Modules\Organization\Http\Controllers\StoreController;
 use App\Modules\Organization\Http\Controllers\UserController;
 use App\Modules\Organization\Http\Controllers\WarehouseController;
+use App\Modules\FieldSales\Http\Controllers\MyTripsController;
+
 use Illuminate\Support\Facades\Route;
 
 Route::prefix('v1')->group(function () {
@@ -321,6 +323,7 @@ Route::prefix('v1')->group(function () {
 
         // Field sales: salesperson accounts, issuing stock to their van, and checking it back in
         Route::get('field/me', [TripController::class, 'mine']);
+        Route::get('/field/my-trips', [MyTripsController::class, 'index']);
         Route::get('imprests', [ImprestController::class, 'index'])->middleware('can:imprest.view');
         Route::get('imprests/open-trips', [ImprestController::class, 'open'])->middleware('can:imprest.view');
         Route::get('imprests/out', [ImprestController::class, 'out'])->middleware('can:imprest.view');
