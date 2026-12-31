@@ -13,6 +13,7 @@ use App\Modules\Inventory\Services\DocumentNumber;
 use App\Modules\Organization\Models\Warehouse;
 use App\Support\Tenancy\AccessScope;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -79,26 +80,17 @@ class FuelService
 
             $van = $driver ? Warehouse::vanOf($driver->id) : null;
             $trip = $van ? Trip::withoutGlobalScopes()->where('van_warehouse_id', $van->id)->where('status', 'open')->first() : null;
-            // The voucher belongs to the branch of the person it is for, so the cashier who will hand over the fuel
-            // can see it. Someone tied to one branch can only raise vouchers inside it, so theirs stays put; but the
-            // owner, who works across the whole business, was stamping every voucher with whichever branch he
-            // happened to be looking at — a voucher for a driver at Jeje landed under Loko and the Jeje cashier
-            // never saw it.
-            $branchId = $this->access->isBranchLocked()
-                ? $this->access->branchId()
-                : ($van?->branch_id ?? $driver?->branch_id ?? $this->access->branchId() ?? $actor->branch_id);
+            $branchId = $this->voucherBranch($station->store_id, $driver, $van) ?? $actor->branch_id;
 
             $branchId ??= Warehouse::withoutGlobalScopes()->where('store_id', $station->store_id)->value('branch_id');
 
             // A registered vehicle wins over free text, and the voucher follows the trip's vehicle when none is named.
             $registered = $vehicleId ? \App\Modules\Fleet\Models\Vehicle::find($vehicleId) : ($trip?->vehicle_id ? \App\Modules\Fleet\Models\Vehicle::find($trip->vehicle_id) : null);
 
-            // The branch above is the deliberate one, so the cross-branch guard is stood down for this write alone:
-            // the owner raising a voucher for Jeje while Loko is on his screen is the whole point of it, and the
-            // guard exists to stop a branch-tied user straying, not to stop this.
+            // The branch above is the deliberate one, so the cross-branch guard is stood down for this write alone.
             $voucher = $this->access->withoutScope(fn () => FuelVoucher::create([
                 'store_id' => $station->store_id, 'branch_id' => $branchId, 'fuel_station_id' => $station->id, 'driver_id' => $driver?->id,
-                ...(\Illuminate\Support\Facades\Schema::hasColumn('fuel_vouchers', 'recipient_type') ? [
+                ...(Schema::hasColumn('fuel_vouchers', 'recipient_type') ? [
                     'recipient_type' => $recipient['recipient_type'] ?? ($van ? 'van_salesman' : 'user'),
                     'recipient_name' => $recipient['recipient_name'] ?? $driver?->name, 'recipient_phone' => $recipient['recipient_phone'] ?? $driver?->phone,
                 ] : []),
@@ -122,13 +114,54 @@ class FuelService
         });
     }
 
-    /** A driver handed a voucher back unused: the litres and the money go back to the station's balance, and the reason is kept. */
+    /**
+     * Which branch a voucher is filed under:
+     * - someone tied to one branch: their own branch;
+     * - a van salesman: the van's branch;
+     * - anyone else (owner, other users, outsiders) issued under "All branches": the main branch;
+     * - anyone else issued with a branch selected: their branch, else the selected one.
+     */
+    private function voucherBranch(int $storeId, ?User $driver, ?Warehouse $van): ?int
+    {
+        $selected = $this->access->branchId();
+
+        if ($this->access->isBranchLocked()) {
+            return $selected;
+        }
+
+        if ($van) {
+            return $van->branch_id ?? $selected ?? $this->mainBranchId($storeId);
+        }
+
+        if (! $selected) {
+            return $this->mainBranchId($storeId);
+        }
+
+        return $driver?->branch_id ?? $selected;
+    }
+
+    /** The branch flagged as main, or the first one created if there is no such flag. */
+    private function mainBranchId(int $storeId): ?int
+    {
+        $query = fn () => DB::table('branches')->where('store_id', $storeId)
+            ->when(Schema::hasColumn('branches', 'deleted_at'), fn ($q) => $q->whereNull('deleted_at'));
+
+        foreach (['is_main', 'is_head_office', 'is_default'] as $flag) {
+            if (Schema::hasColumn('branches', $flag) && ($id = $query()->where($flag, true)->value('id'))) {
+                return (int) $id;
+            }
+        }
+
+        $id = $query()->orderBy('id')->value('id');
+
+        return $id ? (int) $id : null;
+    }
+
     /**
      * Take a top-up back off a station: the money and the litres both come off, and the ledger entry is reversed.
      *
-     * Topping up the wrong station is an easy mistake and until now there was no way back from it. The top-up is
-     * not deleted — it stays on the station's history marked as undone, with a matching entry taking the litres and
-     * the money back off, so the two stations' books both tell the truth about what happened.
+     * Topping up the wrong station is an easy mistake. The top-up is not deleted: it stays on the station's history
+     * marked as undone, with a matching entry taking the litres and the money back off.
      */
     public function reverseTopUp(int $entryId, string $reason, User $actor): FuelStationEntry
     {
@@ -173,6 +206,7 @@ class FuelService
         });
     }
 
+    /** A driver handed a voucher back unused: the litres and the money go back to the station's balance, and the reason is kept. */
     public function void(int $id, string $reason, User $actor): FuelVoucher
     {
         return DB::transaction(function () use ($id, $reason, $actor) {
